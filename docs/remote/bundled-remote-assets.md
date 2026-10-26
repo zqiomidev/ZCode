@@ -69,16 +69,20 @@ staging。**不要绕过它直接跑 `pnpm bundle:desktop`**：`.env*` 里没有
 落回 test 环境 → `ZCode Preview` + `_TEST` 后缀 + 测试内置 provider 配置。这两个值都是编译期
 常量，装完再改环境变量无效，只能重打。
 
-### 签名默认关闭
+### Windows 打包与 winCodeSign（符号链接）问题
 
-脚本默认注入 `CSC_IDENTITY_AUTO_DISCOVERY=false`。原因：electron-builder 一旦进入 signtool 分支
-就会下载 winCodeSign，而该归档内含 macOS 的 dylib 符号链接；普通 Windows 账户没有
-`SeCreateSymbolicLinkPrivilege`，7z 解包会以 `exit status 2` 失败并中断整次打包（表现为
-`cannot execute`、`Sub items Errors: 2`）。
+`electron-builder.config.js` 固定了 `toolsets: { winCodeSign: "1.1.0" }`。原因：Windows 打包要用
+rcedit 改写 exe 图标/版本资源，而未配置 toolsets 时会走 legacy 分支下载 `winCodeSign-2.6.0.7z`；
+该归档包含 macOS 的 `libcrypto.dylib` / `libssl.dylib` 符号链接，普通 Windows 账户没有
+`SeCreateSymbolicLinkPrivilege`，7z 解包以 `exit status 2` 中断整次打包。
 
-确需正式签名时加 `--sign`，并先满足：本机有代码签名证书 + 已开启 Windows“开发者模式”或用管理员
-终端（二者都能拿到创建符号链接的权限）。如果此前的失败留下了半解包缓存，可清理：
-`%LOCALAPPDATA%\electron-builder\Cache\winCodeSign\*`。
+这与代码签名无关：没有证书时签名本身已被 electron-builder 跳过（日志里的 `signing with signtool.exe`
+只是无条件打印，随后 `signFile` 直接返回 false）。`CSC_IDENTITY_AUTO_DISCOVERY` 只影响证书自动发现，
+不解决这个问题。固定 1.1.0 toolset 后只下载 761 kB 的 `rcedit-windows` 归档，不含任何符号链接。
+
+脚本默认仍注入 `CSC_IDENTITY_AUTO_DISCOVERY=false`，避免机器上恰好装了证书时打包过程中触发签名。
+确需正式签名时加 `--sign`，并满足：证书 + Windows“开发者模式”或管理员终端。此前的失败可能留下
+半解包缓存，可清理：`%LOCALAPPDATA%\electron-builder\Cache\winCodeSign\*`。
 
 ## 边界
 

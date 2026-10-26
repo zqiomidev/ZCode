@@ -678,6 +678,11 @@ export default {
     // 这里改用 electron-builder 的专用配置，只影响 Electron runtime zip 下载。
     mirror: resolveElectronDownloadMirror(),
   },
+  // Windows 打包要用 rcedit 改写 exe 图标/版本资源。toolsets 未配置时 electron-builder 走 legacy
+  // 分支下载 winCodeSign-2.6.0.7z，而该归档包含 macOS 的 libcrypto/libssl 符号链接；普通 Windows
+  // 账户没有 SeCreateSymbolicLinkPrivilege，7z 解包会以 exit status 2 中断整次打包（与代码签名无关：
+  // 无证书时签名本身已被跳过）。固定到 1.1.0 toolset 后只下载 761 kB 的 rcedit-windows 归档，不含符号链接。
+  toolsets: { winCodeSign: "1.1.0" },
   productName: desktopProductIdentity.productName,
   directories: {
     // macOS arm64/x64 CI 可能共享同一个 checkout 并行打包。

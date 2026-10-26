@@ -155,9 +155,9 @@ function resolveBuildEnv(options) {
     ZCODE_PREVIEW_IDENTITY: "0",
   };
 
-  // 本地私有构建默认关签名。原因：electron-builder 一旦进入 signtool 分支就会下载
-  // winCodeSign，而该归档里有 darwin/*/lib/*.dylib 符号链接；普通 Windows 账户没有
-  // SeCreateSymbolicLinkPrivilege，7z 解包直接 exit status 2，整次打包中断。
+  // 本地私有构建默认关签名：不主动发现证书，避免"机器上恰好装了证书"时打包过程中弹签名/失败。
+  // 注意：winCodeSign 解包失败与签名无关（无证书时签名本就被跳过），真正原因是 rcedit 走了
+  // legacy toolset，已在 electron-builder.config.js 的 `toolsets.winCodeSign` 修掉。
   // 需要签名的场景用 --sign 显式打开（要求：证书 + 开发者模式或管理员权限）。
   if (options.enableSigning) {
     delete env.CSC_IDENTITY_AUTO_DISCOVERY;

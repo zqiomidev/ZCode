@@ -14,6 +14,7 @@ import { loadBuiltinProviderConfig } from "../../scripts/builtin-provider-config
 import { noticesFileName, stageElectronNotices } from "../../scripts/third-party-notices.mjs";
 import { resolveNativeSearchReleasePlan } from "../../scripts/native-search-tools-config.mjs";
 import { getBuildMetadata } from "./scripts/build-metadata.mjs";
+import { bundledRemoteAssetsExtraResources } from "./scripts/bundled-remote-assets.mjs";
 import { collectRuntimeModuleClosureEntries } from "./scripts/runtime-dependency-closure.mjs";
 import {
   resolvePackagedNodePtyPrebuildPath,
@@ -867,6 +868,9 @@ export default {
         ]
       : []),
     { from: resolve(workspaceRoot, noticesFileName), to: noticesFileName },
+    // 离线/私有构建：把 `pnpm stage:bundled-remote-assets` 产出的 remote assets 随包发布，
+    // WSL/SSH 安装远端运行时不再需要官方 CDN。未 staging 时该函数返回空数组，普通构建零影响。
+    ...bundledRemoteAssetsExtraResources({ version: buildMetadata.appVersion }),
     ...(targetPlatform.os === "darwin"
       ? [
           ...(shouldPackageComputerUseHelper

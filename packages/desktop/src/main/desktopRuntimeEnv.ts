@@ -38,6 +38,7 @@ import {
   type ResolveRemoteCdnOptions,
 } from "./remoteCdn.js";
 import { getElectronAppPath, isElectronAppPackaged } from "./desktopElectronApp.js";
+import { isRemoteAssetCdnDisabled, resolveBundledRemoteAssetsDir } from "./bundledRemoteAssets.js";
 
 declare const __ZCODE_PACKAGED_AGENT_TELEMETRY_ENV__: Readonly<Record<string, string>> | undefined;
 
@@ -336,14 +337,27 @@ export function resolveRemoteAssetDirs(
 
   // remote 资源之前和 desktop 本地 provider 资源共用安装包内路径，
   // 结果打包后会把整套 Linux 远程运行时一起塞进 .app，和“remote 资源走 CDN / mock-cdn”的职责边界冲突。
-  // 这里改成显式分流：开发态只读仓库里的 mock-cdn；生产态统一走 CDN + 本地缓存目录，
-  // 不再暴露任何安装包内 remote-assets 路径，避免 remote 资源再次被塞回安装包。
+  // 这里改成显式分流：开发态只读仓库里的 mock-cdn；生产态默认走 CDN + 本地缓存目录，
+  // 只有构建期显式随包了 remote assets（resources/remote-assets）时才把它当本地 CDN 根使用。
   // 功能开关：开发态默认继续走 mock-cdn，只有显式打开开关才切到公网 CDN。
   // 这样能兼容离线开发场景，同时允许在开发环境提前验证真实 CDN 下载链路。
   if (isElectronAppPackaged() || shouldUseRemoteCdnInDevelopment(localEnv)) {
+    // 离线/私有构建可以把 remote assets 打进安装包：命中 resources/remote-assets 时
+    // 直接把它当作本地 CDN 根下发（与开发态 mock-cdn 同构），WSL/SSH 安装远端运行时
+    // 就只需从本机上传，不再依赖官方 CDN。
+    const bundledRemoteAssetsDir = isElectronAppPackaged()
+      ? resolveBundledRemoteAssetsDir({
+          resourcesPath: process.resourcesPath,
+          version: ZCODE_VERSION,
+          env: process.env,
+        })
+      : undefined;
+    // ZCODE_REMOTE_ASSET_CDN_DISABLED=1 时不下发 CDN 基址：包内缺目标平台归档会明确失败，
+    // 而不是静默回退到官方 CDN。
+    const shouldDisableRemoteCdn = isRemoteAssetCdnDisabled(process.env);
     return {
-      remoteCdnBaseUrl,
-      remoteCdnBaseUrls,
+      ...(bundledRemoteAssetsDir ? { mockCdnDir: bundledRemoteAssetsDir } : {}),
+      ...(shouldDisableRemoteCdn ? {} : { remoteCdnBaseUrl, remoteCdnBaseUrls }),
       remoteCacheDir: resolveRemoteAssetCacheDir(localEnv),
     };
   }

@@ -1,0 +1,85 @@
+# 随包 Remote Assets（免官方 CDN）
+
+## 背景
+
+默认情况下，Desktop 连接 WSL / SSH 远端时由 Host 先从官方 CDN 下载远端运行时归档
+（`source-server-release.json` + `zcode-server-<target>.tar.gz`），再按 `local-download-upload`
+上传到远端安装。私有/离线环境（内网 WSL、无外网 SSH 目标）需要把这份归档直接放进安装包。
+
+## 方案
+
+复用既有的"本地 CDN 根"通道（`mockCdnDir`），不新增下载、上传或安装逻辑。
+
+包内布局与开发态 `mock-cdn` 同构：
+
+```text
+<install>/resources/remote-assets/
+  releases/<version>/
+    source-server-release.json
+    zcode-server-linux-x64.tar.gz
+```
+
+主进程在打包态检测到该目录时，把它作为 `mockCdnDir` 下发给 Host；
+`resolveSourceServerReleaseAsset()` 的 `local-download-upload` 分支随即命中本地归档，
+远端安装链路不变。
+
+## 组成
+
+- `packages/desktop/scripts/stage-bundled-remote-assets.mjs`
+  输入 `packages/desktop/mock-cdn/releases/<version>/`，复制所选 target 并**重写 descriptor**。
+- `packages/desktop/scripts/bundled-remote-assets.mjs`
+  路径约定与 `extraResources` 条目生成；staging 目录不存在时返回空数组。
+- `packages/desktop/src/main/bundledRemoteAssets.ts`
+  运行时解析 `resources/remote-assets/releases/<version>`。
+- `scripts/package-windows.mjs`（`pnpm package:win`）
+  一键入口：国内镜像 + 正式身份 + remote assets staging + electron-builder。
+
+## 为什么必须重写 descriptor
+
+`resolveLocalDescriptor()` 只要发现 descriptor 列出了某个 target 但归档文件缺失，就会直接抛
+"校验失败"，不会回退 CDN。安装包只带 `linux-x64` 时若原样复制含 4 个 target 的 descriptor，
+连接 macOS 远端会变成一个假故障。因此 staging 按实际打入包内的 target 重新生成 descriptor，
+让它成为包内资源的唯一事实来源。
+
+## 开关
+
+两个开关都是运行期变量（主进程读取），不需要重新打包：
+
+- `ZCODE_DISABLE_BUNDLED_REMOTE_ASSETS=1`：忽略包内资源，回到官方 CDN。
+- `ZCODE_REMOTE_ASSET_CDN_DISABLED=1`：不下发任何 CDN 基址；包内缺目标平台时明确失败而非联网。
+
+## 使用
+
+```bash
+# 只打 linux-x64（默认）
+pnpm package:win
+
+# WSL 同时覆盖 arm64
+pnpm package:win -- --remote-targets=linux-x64,linux-arm64
+
+# 已有 desktop/out，只要重新出包
+pnpm package:win -- --skip-install --skip-build
+```
+
+产物：`packages/desktop/dist/ZCode-<version>-win-x64.exe`。
+
+一键脚本做三件事：国内镜像（npm registry / Electron runtime / electron-builder binaries 全走
+npmmirror）、正式身份（`ZCODE_ENV=production` + `ZCODE_PREVIEW_IDENTITY=0`）、remote assets
+staging。**不要绕过它直接跑 `pnpm bundle:desktop`**：`.env*` 里没有 `ZCODE_ENV`，缺了它会静默
+落回 test 环境 → `ZCode Preview` + `_TEST` 后缀 + 测试内置 provider 配置。这两个值都是编译期
+常量，装完再改环境变量无效，只能重打。
+
+## 边界
+
+- 只覆盖默认的 `local-download-upload` 安装策略（WSL 天然如此，SSH 默认如此）。
+  SSH 选择 `remote-download` 时仍要求远端能直接访问归档 URL，随包资源不参与。
+- 包内没有的远端平台默认回退官方 CDN；需要"绝不联网"时叠加 `ZCODE_REMOTE_ASSET_CDN_DISABLED=1`。
+- 每个 linux target 的归档包含目标 Node 运行时与 server bundle，会让安装包相应增大；
+  默认只打 `linux-x64` 以控制体积（`bundles` 体积审计上限 500 MiB）。
+
+## 验证
+
+- `packages/desktop/test/bundledRemoteAssets.test.ts`：目录识别、开关语义、descriptor 裁剪、
+  缺 target/缺 staging 的失败路径，以及与 `@zcode/shared` descriptor 文件名的契约一致性。
+- 打包后手工确认：`<install>/resources/remote-assets/releases/<version>/` 存在且只含所选 target；
+  断开外网后连接 WSL / SSH，仍能完成远端运行时安装。

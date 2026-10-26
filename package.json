@@ -65,6 +65,8 @@
     "count-lines": "bash scripts/count-lines.sh",
     "prepare:remote-assets": "pnpm --filter @zcode/server-cli stage:remote-assets",
     "prepare:remote-assets:linux": "pnpm --filter @zcode/server-cli stage:remote-assets --linux",
+    "stage:bundled-remote-assets": "node packages/desktop/scripts/stage-bundled-remote-assets.mjs",
+    "package:win": "node scripts/package-windows.mjs",
     "ci:assert-node": "node scripts/assert-node-version.mjs",
     "build:cua": "pnpm --filter @zcode/zcode-cua build",
     "doctor:macos-release": "bash scripts/doctor-macos-release-app.sh",

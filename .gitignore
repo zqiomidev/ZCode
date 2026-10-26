@@ -12,6 +12,8 @@ packages/desktop/bundled-resources/
 packages/desktop/bundled-agents/
 packages/desktop/bundled-tools/
 packages/desktop/mock-cdn/
+# 随包 remote assets staging 输出（pnpm stage:bundled-remote-assets），构建产物不入库。
+packages/desktop/bundled-remote-assets/
 packages/desktop/.e2e-home/
 # 修复原因：Windows shard runner 会生成带 run id 的 HOME；中断后不应把测试产物误判为源码改动。
 packages/desktop/.e2e-home-*/

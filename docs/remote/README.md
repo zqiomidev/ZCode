@@ -62,3 +62,5 @@ R3 主规格（身份 / 连接 / 迁移）
 - [2026-09-10 历史重跑](../testing/r3-remote-full-rerun-2026-09-10.md)：原基线结果；[历史归档索引](../archive/remote-r3/README.md)可定位更早证据。
 
 记录中的 PASS 只适用于所列源码、构建、场景与环境。文档压缩不补跑测试、不改变状态，也不删除原始 artifact。
+
+离线/私有构建（安装包内自带远端运行时归档，不走官方 CDN）见[随包 Remote Assets](bundled-remote-assets.md)。

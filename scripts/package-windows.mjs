@@ -56,6 +56,7 @@ function parseArgs(argv) {
     skipBuild: false,
     skipRemoteAssets: false,
     useDomesticMirrors: true,
+    enableSigning: false,
     registry: undefined,
     dryRun: false,
   };
@@ -72,6 +73,7 @@ function parseArgs(argv) {
           "  --skip-install                不执行 pnpm install",
           "  --skip-build                  不执行 pnpm build:bootstrap",
           "  --skip-remote-assets          不 staging / 不随包 remote assets（走官方 CDN）",
+          "  --sign                        保留 electron-builder 签名（需要证书 + 符号链接权限）",
           "  --no-mirror                   不使用国内镜像预设",
           "  --registry=<url>              覆盖 npm registry",
           "  --dry-run                     只打印步骤，不执行",
@@ -93,6 +95,10 @@ function parseArgs(argv) {
     }
     if (arg === "--no-mirror") {
       options.useDomesticMirrors = false;
+      continue;
+    }
+    if (arg === "--sign") {
+      options.enableSigning = true;
       continue;
     }
     if (arg === "--dry-run") {
@@ -148,6 +154,16 @@ function resolveBuildEnv(options) {
     ZCODE_ENV: "production",
     ZCODE_PREVIEW_IDENTITY: "0",
   };
+
+  // 本地私有构建默认关签名。原因：electron-builder 一旦进入 signtool 分支就会下载
+  // winCodeSign，而该归档里有 darwin/*/lib/*.dylib 符号链接；普通 Windows 账户没有
+  // SeCreateSymbolicLinkPrivilege，7z 解包直接 exit status 2，整次打包中断。
+  // 需要签名的场景用 --sign 显式打开（要求：证书 + 开发者模式或管理员权限）。
+  if (options.enableSigning) {
+    delete env.CSC_IDENTITY_AUTO_DISCOVERY;
+  } else {
+    env.CSC_IDENTITY_AUTO_DISCOVERY = "false";
+  }
 
   if (options.useDomesticMirrors) {
     const registry = options.registry?.trim() || DOMESTIC_NPM_REGISTRY;
@@ -275,6 +291,13 @@ function main() {
   );
   console.log(`[package:win] mirrors=${mirrorLabel}`);
   console.log(`[package:win] bundled remote assets=${remoteAssetsLabel}`);
+  console.log(`[package:win] code signing=${options.enableSigning ? "enabled" : "disabled"}`);
+  if (options.enableSigning) {
+    console.warn(
+      "[package:win] 已开启签名：需要本机存在代码签名证书，且 Windows 开发者模式或管理员权限" +
+        "（winCodeSign 解包要创建符号链接，否则 7z 报 exit status 2）",
+    );
+  }
   console.log(`[package:win] steps: ${steps.map((step) => step.label).join(" -> ")}`);
 
   if (options.dryRun) {

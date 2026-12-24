@@ -37,6 +37,8 @@
 - 配置与运行时文件由 Desktop main 的本地 API adapter 独占；Host 只提供既有服务。
 - 每次 API 调用临时向当前窗口 Host 建立本地 attachment，调用结束立即释放；
   窗口/Host 尚未就绪或应用退出时返回 503 / 停止监听。
+- 无界面创建会话使用 `deferPersistenceUntilFirstPrompt`：空会话在首次输入接纳时统一持久化
+  session 主记录，避免 `session_input` 外键早于主记录写入。
 - 请求不持久化会话状态；会话、任务和运行态仍由既有 Host/CLI runtime 唯一拥有。
 - 外部客户端统一使用 `web-remote-replayable` 语义，不改变桌面 `desktop-continuous` 主链路。
 

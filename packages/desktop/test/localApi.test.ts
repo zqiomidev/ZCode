@@ -439,6 +439,7 @@ describe("desktop local API backend", () => {
     expect(empty).toEqual({ session: { taskId: "task-1", title: "New" } });
     expect(taskService.createTask).toHaveBeenCalledWith({
       workspacePath: "/workspace",
+      deferPersistenceUntilFirstPrompt: true,
       mode: "guarded",
     });
 
@@ -451,6 +452,7 @@ describe("desktop local API backend", () => {
     expect(taskService.createTask).toHaveBeenLastCalledWith({
       workspacePath: "/workspace",
       workspaceIdentity: "local:/workspace",
+      deferPersistenceUntilFirstPrompt: true,
     });
     expect(taskService.sendPrompt).toHaveBeenLastCalledWith({
       taskId: "task-1",

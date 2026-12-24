@@ -51,6 +51,9 @@ export function createDesktopLocalApiBackend(options: {
         const taskService = services.zcodeTaskService;
         const task = await taskService.createTask({
           ...workspaceScope(input),
+          // 无界面 API 创建空会话后会立即发送首条输入，需让 V4 输入接纳先持久化 session 主记录，
+          // 否则 session_input 外键会先于 session 主记录写入而失败。
+          deferPersistenceUntilFirstPrompt: true,
           ...(input.mode ? { mode: input.mode } : {}),
           ...(input.model ? { model: input.model } : {}),
           ...(input.thoughtLevel ? { thoughtLevel: input.thoughtLevel } : {}),

@@ -33,13 +33,43 @@ async function run(
   });
 }
 
-async function main(): Promise<void> {
-  const linuxOnly = process.argv.slice(2).includes("--linux");
-  // E2E onPrepare 已在本轮构建 agent bundle 时传入：所有 target 复用它，不再构建第二轮。
-  const callerBuiltAgent = process.argv.slice(2).includes("--skip-agent-build");
-  const targets = linuxOnly
+type RemoteReleaseTarget = (typeof SOURCE_SERVER_REMOTE_RELEASE_TARGETS)[number];
+
+function resolveTargets(argv: readonly string[], linuxOnly: boolean): RemoteReleaseTarget[] {
+  const scopedTargets = linuxOnly
     ? SOURCE_SERVER_REMOTE_RELEASE_TARGETS.filter((target) => target.startsWith("linux-"))
     : SOURCE_SERVER_REMOTE_RELEASE_TARGETS;
+  const targetFlag = argv.find((arg) => arg.startsWith("--targets="));
+  if (!targetFlag) return [...scopedTargets];
+
+  const requested = [
+    ...new Set(
+      targetFlag
+        .slice("--targets=".length)
+        .split(",")
+        .map((target) => target.trim())
+        .filter((target) => target.length > 0),
+    ),
+  ];
+  if (requested.length === 0) {
+    throw new Error("Invalid --targets: at least one target is required");
+  }
+  const targets: RemoteReleaseTarget[] = [];
+  for (const target of requested) {
+    if (!scopedTargets.includes(target as RemoteReleaseTarget)) {
+      throw new Error(`Invalid --targets entry: ${target} (allowed: ${scopedTargets.join(", ")})`);
+    }
+    targets.push(target as RemoteReleaseTarget);
+  }
+  return targets;
+}
+
+async function main(): Promise<void> {
+  const argv = process.argv.slice(2);
+  const linuxOnly = argv.includes("--linux");
+  // E2E onPrepare 已在本轮构建 agent bundle 时传入：所有 target 复用它，不再构建第二轮。
+  const callerBuiltAgent = argv.includes("--skip-agent-build");
+  const targets = resolveTargets(argv, linuxOnly);
   const env = { ...process.env };
   if (linuxOnly) {
     // Linux 开发入口与 dev:desktop 共用 production 默认值，避免远端模型配置退回 test。

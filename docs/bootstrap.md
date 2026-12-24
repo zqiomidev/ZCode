@@ -8,6 +8,8 @@
 
 Linux SSH 开发验证使用 `pnpm prepare:remote-assets:linux`，只构建 `linux-x64` 和
 `linux-arm64`，不执行 submodule 初始化、依赖安装或其它 workspace 的 bootstrap 构建。
+如需只构建其中部分 target，可追加 `--targets=linux-x64`（逗号分隔，且必须在 `--linux`
+允许的 `linux-*` 范围内）；未提供时保持默认双架构。
 该命令复用 Source Server staging：构建一次 Server CLI/Core，第一目标构建 Agent 和所需
 插件 runtime，第二目标复用同轮 Agent；各目标仍携带完整的 Node、工具、依赖与插件资源。
 前提是工作区已安装依赖。它不启动 Desktop，也不自动连接或更新远端。

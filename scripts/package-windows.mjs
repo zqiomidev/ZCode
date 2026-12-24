@@ -208,11 +208,17 @@ function buildSteps(options) {
     });
   }
   if (!options.skipRemoteAssets) {
-    // linux-x64/arm64 两个远端运行时归档；先产出到 mock-cdn，再按 target 裁剪成包内资源。
+    // 只构建所选远端 target，避免打 linux-x64 时顺带产出 arm64 归档。
     steps.push({
       label: "stage remote assets (linux)",
       command: pnpmCommand,
-      args: ["prepare:remote-assets:linux"],
+      args: [
+        "--filter",
+        "@zcode/server-cli",
+        "stage:remote-assets",
+        "--linux",
+        `--targets=${options.remoteTargets}`,
+      ],
     });
     steps.push({
       label: `bundle remote assets (${options.remoteTargets})`,

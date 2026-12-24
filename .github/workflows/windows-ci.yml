@@ -1,0 +1,85 @@
+name: Windows CI
+
+on:
+  pull_request:
+    branches: [main, staging]
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.14.0
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check Node version
+        run: pnpm ci:assert-node
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Unit tests
+        run: pnpm test:unit
+
+  build-windows:
+    name: Build Windows package
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.14.0
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Windows installer (x64) with bundled Linux x64 remote assets
+        run: pnpm package:win -- --skip-install --remote-targets=linux-x64
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: zcode-windows-x64
+          path: packages/desktop/dist/*.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Linux x64 remote CDN assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: zcode-remote-assets-linux-x64
+          path: packages/desktop/bundled-remote-assets
+          if-no-files-found: error
+          retention-days: 7

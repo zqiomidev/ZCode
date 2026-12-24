@@ -84,6 +84,21 @@ rcedit 改写 exe 图标/版本资源，而未配置 toolsets 时会走 legacy �
 确需正式签名时加 `--sign`，并满足：证书 + Windows“开发者模式”或管理员终端。此前的失败可能留下
 半解包缓存，可清理：`%LOCALAPPDATA%\electron-builder\Cache\winCodeSign\*`。
 
+## GitHub Actions
+
+`.github/workflows/windows-ci.yml` 的 `build-windows` job 在构建 Windows 安装包时一并打包
+Linux x86-64 远端资源：
+
+- 执行 `pnpm package:win -- --skip-install --remote-targets=linux-x64`，不再传
+  `--skip-remote-assets`；一键脚本把 `--targets=linux-x64` 传给 remote assets staging，
+  只构建并发布 `linux-x64`，不产出 `linux-arm64`。安装包内
+  `resources/remote-assets/releases/<version>/` 只包含 `source-server-release.json` 与
+  `zcode-server-linux-x64.tar.gz`。
+- 额外上传独立 artifact `zcode-remote-assets-linux-x64`：内容为
+  `packages/desktop/bundled-remote-assets/`（即裁剪后的 `releases/<version>/` 单目标 CDN 组），
+  可直接用于离线分发或上传到自建 CDN；不包含 linux-arm64 或其它平台。
+- Windows 安装包仍上传为 `zcode-windows-x64`（`packages/desktop/dist/*.exe`）。
+
 ## 边界
 
 - 只覆盖默认的 `local-download-upload` 安装策略（WSL 天然如此，SSH 默认如此）。

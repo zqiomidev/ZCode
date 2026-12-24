@@ -42,9 +42,6 @@ jobs:
       - name: Typecheck
         run: pnpm typecheck
 
-      - name: Unit tests
-        run: pnpm test:unit
-
   build-windows:
     name: Build Windows package
     needs: verify

@@ -161,6 +161,10 @@ import {
   runWebRemoteControlActionInRenderer,
   type MobileLogSink,
 } from "#src/main/web-remote-relay/index.js";
+import {
+  startDesktopLocalApi,
+  type DesktopLocalApiServerHandle,
+} from "./local-api/index.js";
 import { createWebRemoteControlFeatureGate } from "./webRemoteControlFeatureGate.js";
 import { reconnectWebRemoteControlWorkspaceInRenderer } from "./webRemoteControlRendererReconnect.js";
 import { sendWebRemoteControlStatusChangedToWindow } from "./webRemoteControlStatusEvents.js";
@@ -801,6 +805,7 @@ const forceQuitRef = { current: false };
 const explicitQuitRef = { current: false };
 let appQuitPreparationInFlight: Promise<void> | null = null;
 let hasPreparedAppQuit = false;
+let desktopLocalApiRuntime: DesktopLocalApiServerHandle | null = null;
 const windowWorkspaceMap = new Map<number, Set<string>>();
 const windowTaskRealtimeHostIdMap = new Map<number, string>();
 const windowUnreadCountMap = new Map<number, number>();
@@ -1577,6 +1582,8 @@ async function prepareAppQuit(reason: string, kind: AppShutdownKind = "normal"):
   cronScheduler = null;
   const extensionHostToDispose = extensionHostSupervisor;
   extensionHostSupervisor = null;
+  const localApiToClose = desktopLocalApiRuntime;
+  desktopLocalApiRuntime = null;
 
   const hostProcesses = [
     ...new Set([...windowHostProcessMap.values(), ...listDisposingHostProcesses()]),
@@ -1629,6 +1636,9 @@ async function prepareAppQuit(reason: string, kind: AppShutdownKind = "normal"):
         },
       ),
     ),
+    localApiToClose?.close().catch((error) => {
+      logger.warn(`[app-quit] local API close failed (${reason}):`, error);
+    }),
   ])
     .then(() => {
       logger.info(`[app-quit] host process cleanup completed (${reason})`);
@@ -3173,6 +3183,37 @@ app.whenReady().then(async () => {
   const primaryWindow = getApplicationWindowsExcludingCuaIndicator()[0];
   if (primaryWindow) {
     scheduleReportPerfAppStartAfterMainViewReady(primaryWindow.webContents, logger);
+  }
+  try {
+    desktopLocalApiRuntime = await startDesktopLocalApi({
+      configDir: getAppConfigDir(),
+      env: process.env,
+      version: ZCODE_VERSION || app.getVersion(),
+      logger,
+      acquireHostPort: async () => {
+        const win = getApplicationWindowsExcludingCuaIndicator()[0];
+        if (!win || win.isDestroyed()) {
+          throw new Error("desktop host unavailable: no active window");
+        }
+        try {
+          const attached = await webRemoteControlSharedHostAttachments.attachWorkspaceHost(
+            win.id,
+            { kind: "local", workspacePath: "" },
+          );
+          return {
+            port: attached.port,
+            dispose: () => {
+              webRemoteControlSharedHostAttachments.releaseAttachment(attached.attachmentId);
+            },
+          };
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          throw new Error(`desktop host unavailable: ${message}`);
+        }
+      },
+    });
+  } catch (error) {
+    logger.warn("[local-api] startup failed", error);
   }
 
   // 启动后检测 CPU 架构是否匹配（如 Apple 芯片误装 x64 版本经 Rosetta 转译运行），

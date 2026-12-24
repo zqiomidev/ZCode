@@ -1356,6 +1356,23 @@ modules:
     layers:
       ui: .
     owner: conversation
+  # desktop-local-api：由 architecture:adopt 登记
+  - id: desktop-local-api
+    roots:
+      - packages/desktop/src/main/local-api
+    managed: true
+    requires:
+      - client
+      - desktop
+      - rpc
+      - services
+      - shared
+    publicEntrypoints:
+      - packages/desktop/src/main/local-api/index.ts
+      - packages/desktop/src/main/local-api/contract.ts
+    layers:
+      adapters: .
+    owner: remote
 
   # 发行策略使用独立目录；修改后的文件由本模块承担边界检查。
   - id: request-security-edition

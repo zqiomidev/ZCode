@@ -1,0 +1,600 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { IServiceAccessor } from "@zcode/services";
+import type { DesktopLocalApiBackend } from "@desktop/main/local-api/index.js";
+import {
+  createDesktopLocalApiBackend,
+  isLoopbackOrPrivateAddress,
+  loadOrCreateLocalApiConfig,
+  startDesktopLocalApi,
+  startLocalApiServer,
+} from "@desktop/main/local-api/index.js";
+
+const TEST_TOKEN = "test-token-0123456789abcdef";
+const cleanups: Array<() => void | Promise<void>> = [];
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) {
+    await cleanup();
+  }
+});
+
+function createFakeBackend() {
+  const listSessions = vi.fn<DesktopLocalApiBackend["listSessions"]>(async () => []);
+  const createSession = vi.fn<DesktopLocalApiBackend["createSession"]>(
+    async () =>
+      ({ session: { taskId: "s1", title: "Session" } }) as never,
+  );
+  const getSession = vi.fn<DesktopLocalApiBackend["getSession"]>(
+    async () =>
+      ({ session: { meta: { taskId: "s1" } }, running: false }) as never,
+  );
+  const sendMessage = vi.fn<DesktopLocalApiBackend["sendMessage"]>(async () => ({
+    sessionId: "s1",
+    inputId: "i1",
+  }));
+  const cancelSession = vi.fn<DesktopLocalApiBackend["cancelSession"]>(async () => {});
+  const respondPermission = vi.fn<DesktopLocalApiBackend["respondPermission"]>(async () => true);
+  const respondElicitation = vi.fn<DesktopLocalApiBackend["respondElicitation"]>(async () => true);
+  return {
+    backend: {
+      listSessions,
+      createSession,
+      getSession,
+      sendMessage,
+      cancelSession,
+      respondPermission,
+      respondElicitation,
+    } satisfies DesktopLocalApiBackend,
+    mocks: {
+      listSessions,
+      createSession,
+      getSession,
+      sendMessage,
+      cancelSession,
+      respondPermission,
+      respondElicitation,
+    },
+  };
+}
+
+async function startServer(backend: DesktopLocalApiBackend) {
+  const handle = await startLocalApiServer({
+    config: { enabled: true, host: "127.0.0.1", port: 0, token: TEST_TOKEN },
+    backend,
+    version: "0.0.0-test",
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  });
+  cleanups.push(() => handle.close());
+  return handle;
+}
+
+function authHeaders(token = TEST_TOKEN): Record<string, string> {
+  return { Authorization: `Bearer ${token}` };
+}
+
+describe("desktop local API config and address policy", () => {
+  it("creates an enabled loopback config with a persistent token", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "zcode-local-api-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+
+    const first = await loadOrCreateLocalApiConfig({ configDir: dir, env: {}, logger });
+    expect(first.enabled).toBe(true);
+    expect(first.host).toBe("127.0.0.1");
+    expect(first.port).toBe(0);
+    expect(first.token.length).toBeGreaterThanOrEqual(32);
+
+    const second = await loadOrCreateLocalApiConfig({ configDir: dir, env: {}, logger });
+    expect(second.token).toBe(first.token);
+    const stored = JSON.parse(await readFile(join(dir, "local-api.json"), "utf8"));
+    expect(stored.token).toBe(first.token);
+  });
+
+  it("supports env overrides and disables cleanly", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "zcode-local-api-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+
+    const disabled = await loadOrCreateLocalApiConfig({
+      configDir: dir,
+      env: { ZCODE_LOCAL_API_ENABLED: "0" },
+      logger,
+    });
+    expect(disabled.enabled).toBe(false);
+
+    const overridden = await loadOrCreateLocalApiConfig({
+      configDir: dir,
+      env: {
+        ZCODE_LOCAL_API_HOST: "127.0.0.1",
+        ZCODE_LOCAL_API_PORT: "41234",
+        ZCODE_LOCAL_API_TOKEN: "custom-token-0123456789",
+      },
+      logger,
+    });
+    expect(overridden).toMatchObject({
+      enabled: true,
+      host: "127.0.0.1",
+      port: 41234,
+      token: "custom-token-0123456789",
+    });
+
+    await expect(
+      loadOrCreateLocalApiConfig({
+        configDir: dir,
+        env: { ZCODE_LOCAL_API_HOST: "8.8.8.8" },
+        logger,
+      }),
+    ).rejects.toThrow(/not loopback\/private/);
+  });
+
+  it("allows only loopback and private network addresses", () => {
+    expect(isLoopbackOrPrivateAddress("127.0.0.1")).toBe(true);
+    expect(isLoopbackOrPrivateAddress("::ffff:127.0.0.1")).toBe(true);
+    expect(isLoopbackOrPrivateAddress("::1")).toBe(true);
+    expect(isLoopbackOrPrivateAddress("10.0.0.5")).toBe(true);
+    expect(isLoopbackOrPrivateAddress("172.16.0.1")).toBe(true);
+    expect(isLoopbackOrPrivateAddress("172.31.255.255")).toBe(true);
+    expect(isLoopbackOrPrivateAddress("192.168.1.20")).toBe(true);
+    expect(isLoopbackOrPrivateAddress("fd00::1")).toBe(true);
+    expect(isLoopbackOrPrivateAddress("8.8.8.8")).toBe(false);
+    expect(isLoopbackOrPrivateAddress("172.32.0.1")).toBe(false);
+    expect(isLoopbackOrPrivateAddress("example.com")).toBe(false);
+    expect(isLoopbackOrPrivateAddress(undefined)).toBe(false);
+  });
+});
+
+describe("desktop local API HTTP server", () => {
+  it("auto-starts from config, writes runtime info, and cleans it on close", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "zcode-local-api-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const handle = await startDesktopLocalApi({
+      configDir: dir,
+      env: { ZCODE_LOCAL_API_TOKEN: TEST_TOKEN, ZCODE_LOCAL_API_PORT: "0" },
+      version: "0.0.0-test",
+      logger,
+      acquireHostPort: async () => {
+        throw new Error("desktop host unavailable: not used");
+      },
+    });
+    expect(handle).not.toBeNull();
+    const runtime = JSON.parse(await readFile(join(dir, "local-api.runtime.json"), "utf8"));
+    expect(runtime).toMatchObject({
+      host: "127.0.0.1",
+      port: handle?.port,
+      url: handle?.url,
+    });
+    const response = await fetch(`${handle?.url}/v1/health`, {
+      headers: authHeaders(),
+    });
+    expect(response.status).toBe(200);
+    await handle?.close();
+    await expect(readFile(join(dir, "local-api.runtime.json"), "utf8")).rejects.toThrow();
+  });
+
+  it("returns null when disabled", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "zcode-local-api-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const handle = await startDesktopLocalApi({
+      configDir: dir,
+      env: { ZCODE_LOCAL_API_ENABLED: "0" },
+      version: "0.0.0-test",
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      acquireHostPort: async () => {
+        throw new Error("not used");
+      },
+    });
+    expect(handle).toBeNull();
+  });
+
+  it("requires a bearer header on 127.0.0.1 and rejects query tokens", async () => {
+    const { backend } = createFakeBackend();
+    const handle = await startServer(backend);
+    const url = `${handle.url}/v1/health`;
+
+    const missing = await fetch(url);
+    expect(missing.status).toBe(401);
+    expect(missing.headers.get("www-authenticate")).toBe("Bearer");
+
+    const wrong = await fetch(url, { headers: authHeaders("wrong-token") });
+    expect(wrong.status).toBe(401);
+
+    const query = await fetch(`${url}?token=${encodeURIComponent(TEST_TOKEN)}`);
+    expect(query.status).toBe(401);
+
+    const ok = await fetch(url, { headers: authHeaders() });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({
+      ok: true,
+      service: "zcode-desktop-local-api",
+      version: "0.0.0-test",
+    });
+  });
+
+  it("proxies session list/create/get/send/cancel routes", async () => {
+    const { backend, mocks } = createFakeBackend();
+    const handle = await startServer(backend);
+    const base = handle.url;
+
+    const list = await fetch(
+      `${base}/v1/sessions?workspacePath=${encodeURIComponent("/workspace")}&limit=5`,
+      { headers: authHeaders() },
+    );
+    expect(list.status).toBe(200);
+    expect(mocks.listSessions).toHaveBeenCalledWith({ workspacePath: "/workspace", limit: 5 });
+
+    const create = await fetch(`${base}/v1/sessions`, {
+      method: "POST",
+      headers: { ...authHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({
+        workspacePath: "/workspace",
+        mode: "build",
+        content: "hello",
+      }),
+    });
+    expect(create.status).toBe(201);
+    expect(mocks.createSession).toHaveBeenCalledWith({
+      workspacePath: "/workspace",
+      mode: "build",
+      content: "hello",
+    });
+
+    const invalidMode = await fetch(`${base}/v1/sessions`, {
+      method: "POST",
+      headers: { ...authHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ workspacePath: "/workspace", mode: "not-a-mode" }),
+    });
+    expect(invalidMode.status).toBe(400);
+
+    const read = await fetch(
+      `${base}/v1/sessions/s1?workspacePath=${encodeURIComponent("/workspace")}&messageLimit=10`,
+      { headers: authHeaders() },
+    );
+    expect(read.status).toBe(200);
+    expect(mocks.getSession).toHaveBeenCalledWith({
+      sessionId: "s1",
+      workspacePath: "/workspace",
+      messageLimit: 10,
+    });
+
+    mocks.getSession.mockResolvedValueOnce(null);
+    const missing = await fetch(
+      `${base}/v1/sessions/missing?workspacePath=${encodeURIComponent("/workspace")}`,
+      { headers: authHeaders() },
+    );
+    expect(missing.status).toBe(404);
+
+    const send = await fetch(`${base}/v1/sessions/s1/messages`, {
+      method: "POST",
+      headers: { ...authHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({
+        workspacePath: "/workspace",
+        content: "continue",
+        inputId: "custom-input",
+      }),
+    });
+    expect(send.status).toBe(202);
+    expect(mocks.sendMessage).toHaveBeenCalledWith({
+      sessionId: "s1",
+      workspacePath: "/workspace",
+      content: "continue",
+      inputId: "custom-input",
+    });
+    expect(await send.json()).toEqual({
+      sessionId: "s1",
+      inputId: "i1",
+      accepted: true,
+    });
+
+    const cancel = await fetch(`${base}/v1/sessions/s1/cancel`, {
+      method: "POST",
+      headers: { ...authHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ workspacePath: "/workspace" }),
+    });
+    expect(cancel.status).toBe(200);
+    expect(mocks.cancelSession).toHaveBeenCalledWith({
+      sessionId: "s1",
+      workspacePath: "/workspace",
+    });
+
+    const unknown = await fetch(`${base}/v1/nope`, { headers: authHeaders() });
+    expect(unknown.status).toBe(404);
+    const wrongMethod = await fetch(`${base}/v1/health`, {
+      method: "POST",
+      headers: authHeaders(),
+    });
+    expect(wrongMethod.status).toBe(405);
+
+    const permission = await fetch(`${base}/v1/sessions/s1/permissions`, {
+      method: "POST",
+      headers: { ...authHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({
+        workspacePath: "/workspace",
+        requestId: "req-1",
+        optionId: "allow_once",
+      }),
+    });
+    expect(permission.status).toBe(200);
+    expect(mocks.respondPermission).toHaveBeenCalledWith({
+      sessionId: "s1",
+      workspacePath: "/workspace",
+      requestId: "req-1",
+      optionId: "allow_once",
+    });
+
+    mocks.respondPermission.mockResolvedValueOnce(false);
+    const permissionMissing = await fetch(`${base}/v1/sessions/s1/permissions`, {
+      method: "POST",
+      headers: { ...authHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({
+        workspacePath: "/workspace",
+        requestId: "missing",
+        optionId: "allow_once",
+      }),
+    });
+    expect(permissionMissing.status).toBe(409);
+
+    const elicitation = await fetch(`${base}/v1/sessions/s1/elicitations`, {
+      method: "POST",
+      headers: { ...authHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({
+        workspacePath: "/workspace",
+        requestId: "ask-1",
+        action: "accept",
+        content: { answer: "yes" },
+      }),
+    });
+    expect(elicitation.status).toBe(200);
+    expect(mocks.respondElicitation).toHaveBeenCalledWith({
+      sessionId: "s1",
+      workspacePath: "/workspace",
+      requestId: "ask-1",
+      action: "accept",
+      content: { answer: "yes" },
+    });
+  });
+
+  it("rejects invalid JSON and oversized bodies", async () => {
+    const { backend } = createFakeBackend();
+    const handle = await startServer(backend);
+    const base = handle.url;
+
+    const invalidJson = await fetch(`${base}/v1/sessions`, {
+      method: "POST",
+      headers: { ...authHeaders(), "content-type": "application/json" },
+      body: "{",
+    });
+    expect(invalidJson.status).toBe(400);
+
+    const oversize = await fetch(`${base}/v1/sessions`, {
+      method: "POST",
+      headers: { ...authHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ workspacePath: "/w", content: "x".repeat(1024 * 1024 + 1) }),
+    });
+    expect(oversize.status).toBe(413);
+  });
+});
+
+describe("desktop local API backend", () => {
+  function createFakeServices() {
+    const calls: string[] = [];
+    const taskService = {
+      createTask: vi.fn(async () => {
+        calls.push("createTask");
+        return { taskId: "task-1", title: "New" };
+      }),
+      listTasks: vi.fn(async () => [{ taskId: "task-1" }, { taskId: "task-2" }]),
+      resumeTask: vi.fn(async () => {
+        calls.push("resumeTask");
+        return { taskId: "task-1" };
+      }),
+      getTaskSnapshot: vi.fn(async () => ({
+        meta: { taskId: "task-1" },
+        messages: [],
+        runtime: {
+          pendingPermissions: [
+            {
+              requestId: "req-1",
+              options: [
+                {
+                  optionId: "allow_once",
+                  response: { decision: "allow" },
+                },
+              ],
+            },
+          ],
+        },
+      })),
+      listActiveTaskIds: vi.fn(async () => ["task-1"]),
+      sendPrompt: vi.fn(async () => {
+        calls.push("sendPrompt");
+      }),
+      stopGeneration: vi.fn(async () => {
+        calls.push("stopGeneration");
+      }),
+      respondPermission: vi.fn(async () => true),
+      respondElicitation: vi.fn(async () => true),
+    };
+    return {
+      calls,
+      services: { zcodeTaskService: taskService } as unknown as IServiceAccessor,
+      taskService,
+    };
+  }
+
+  function createBackend(services: IServiceAccessor) {
+    return createDesktopLocalApiBackend({
+      withServices: async (work) => work(services),
+    });
+  }
+
+  it("creates sessions and optionally sends the first prompt", async () => {
+    const { services, taskService } = createFakeServices();
+    const backend = createBackend(services);
+
+    const empty = await backend.createSession({ workspacePath: "/workspace", mode: "guarded" });
+    expect(empty).toEqual({ session: { taskId: "task-1", title: "New" } });
+    expect(taskService.createTask).toHaveBeenCalledWith({
+      workspacePath: "/workspace",
+      mode: "guarded",
+    });
+
+    const withPrompt = await backend.createSession({
+      workspacePath: "/workspace",
+      workspaceIdentity: "local:/workspace",
+      content: "run tests",
+    });
+    expect(withPrompt.prompt?.inputId).toBeTruthy();
+    expect(taskService.createTask).toHaveBeenLastCalledWith({
+      workspacePath: "/workspace",
+      workspaceIdentity: "local:/workspace",
+    });
+    expect(taskService.sendPrompt).toHaveBeenLastCalledWith({
+      taskId: "task-1",
+      traceId: withPrompt.prompt?.inputId,
+      content: "run tests",
+      clientMode: "web-remote-replayable",
+    });
+  });
+
+  it("resumes before sending a message to an existing session", async () => {
+    const { services, taskService, calls } = createFakeServices();
+    const backend = createBackend(services);
+
+    const result = await backend.sendMessage({
+      workspacePath: "/workspace",
+      workspaceIdentity: "local:/workspace",
+      sessionId: "task-1",
+      content: "next step",
+      inputId: "input-1",
+    });
+
+    expect(result).toEqual({ sessionId: "task-1", inputId: "input-1" });
+    expect(calls).toEqual(["resumeTask", "sendPrompt"]);
+    expect(taskService.resumeTask).toHaveBeenCalledWith({
+      taskId: "task-1",
+      workspacePath: "/workspace",
+      workspaceIdentity: "local:/workspace",
+    });
+    expect(taskService.sendPrompt).toHaveBeenCalledWith({
+      taskId: "task-1",
+      traceId: "input-1",
+      content: "next step",
+      clientMode: "web-remote-replayable",
+    });
+  });
+
+  it("reads snapshots with running state and cancels generation", async () => {
+    const { services, taskService } = createFakeServices();
+    const backend = createBackend(services);
+
+    const result = await backend.getSession({
+      workspacePath: "/workspace",
+      sessionId: "task-1",
+      messageLimit: 20,
+    });
+    expect(result).toEqual({
+      session: {
+        meta: { taskId: "task-1" },
+        messages: [],
+        runtime: {
+          pendingPermissions: [
+            {
+              requestId: "req-1",
+              options: [{ optionId: "allow_once", response: { decision: "allow" } }],
+            },
+          ],
+        },
+      },
+      running: true,
+    });
+    expect(taskService.getTaskSnapshot).toHaveBeenCalledWith({
+      taskId: "task-1",
+      workspacePath: "/workspace",
+      clientMode: "web-remote-replayable",
+      messageLimit: 20,
+    });
+
+    taskService.listActiveTaskIds.mockResolvedValueOnce([]);
+    expect(
+      (
+        await backend.getSession({
+          workspacePath: "/workspace",
+          sessionId: "task-1",
+        })
+      )?.running,
+    ).toBe(false);
+
+    await backend.cancelSession({
+      workspacePath: "/workspace",
+      workspaceIdentity: "local:/workspace",
+      sessionId: "task-1",
+    });
+    expect(taskService.stopGeneration).toHaveBeenCalledWith({
+      taskId: "task-1",
+      workspacePath: "/workspace",
+      workspaceIdentity: "local:/workspace",
+    });
+  });
+
+  it("resolves pending permission options and elicitation responses", async () => {
+    const { services, taskService } = createFakeServices();
+    const backend = createBackend(services);
+
+    await expect(
+      backend.respondPermission({
+        workspacePath: "/workspace",
+        sessionId: "task-1",
+        requestId: "req-1",
+        optionId: "allow_once",
+      }),
+    ).resolves.toBe(true);
+    expect(taskService.respondPermission).toHaveBeenCalledWith({
+      taskId: "task-1",
+      workspacePath: "/workspace",
+      requestId: "req-1",
+      optionId: "allow_once",
+      response: { decision: "allow" },
+    });
+
+    await expect(
+      backend.respondPermission({
+        workspacePath: "/workspace",
+        sessionId: "task-1",
+        requestId: "req-1",
+        optionId: "missing",
+      }),
+    ).resolves.toBe(false);
+    expect(taskService.respondPermission).toHaveBeenCalledTimes(1);
+
+    await expect(
+      backend.respondElicitation({
+        workspacePath: "/workspace",
+        workspaceIdentity: "local:/workspace",
+        sessionId: "task-1",
+        requestId: "ask-1",
+        action: "decline",
+      }),
+    ).resolves.toBe(true);
+    expect(taskService.respondElicitation).toHaveBeenCalledWith({
+      taskId: "task-1",
+      workspacePath: "/workspace",
+      workspaceIdentity: "local:/workspace",
+      requestId: "ask-1",
+      action: "decline",
+      clientMode: "web-remote-replayable",
+    });
+  });
+
+  it("lists sessions and applies the requested limit", async () => {
+    const { services, taskService } = createFakeServices();
+    const backend = createBackend(services);
+
+    const sessions = await backend.listSessions({ workspacePath: "/workspace", limit: 1 });
+    expect(sessions).toEqual([{ taskId: "task-1" }]);
+    expect(taskService.listTasks).toHaveBeenCalledWith({ workspacePath: "/workspace" });
+  });
+});

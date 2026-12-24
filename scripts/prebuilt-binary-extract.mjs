@@ -39,13 +39,20 @@ export function extractPrebuiltArchive({ archivePath, archiveExt, extractDir, cw
   mkdirSync(extractDir, { recursive: true });
   if (archiveExt === "zip") {
     if (process.platform === "win32") {
+      // Bug 原因：Windows CI 由 pwsh 启动，子 powershell.exe(5.1) 继承 PowerShell 7 的
+      // PSModulePath 后会加载不兼容的 Microsoft.PowerShell.Archive，Expand-Archive 报
+      // ExtractToDirectory 重载不匹配。这里从当前 PSHOME 显式加载系统 Archive 模块，
+      // 绕过被污染的模块搜索路径。
+      const archiveModule =
+        "[IO.Path]::Combine($PSHOME,'Modules','Microsoft.PowerShell.Archive','Microsoft.PowerShell.Archive.psd1')";
       runCommand("powershell.exe", [
+        "-NoLogo",
         "-NoProfile",
         "-NonInteractive",
         "-ExecutionPolicy",
         "Bypass",
         "-Command",
-        `Expand-Archive -LiteralPath '${archivePath.replaceAll("'", "''")}' -DestinationPath '${extractDir.replaceAll("'", "''")}' -Force`,
+        `$ErrorActionPreference='Stop'; Import-Module -Name (${archiveModule}) -Force -ErrorAction Stop; Expand-Archive -LiteralPath '${archivePath.replaceAll("'", "''")}' -DestinationPath '${extractDir.replaceAll("'", "''")}' -Force`,
       ]);
       return;
     }

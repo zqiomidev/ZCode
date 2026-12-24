@@ -2418,6 +2418,10 @@ exceptions:
       - packages/ui/src/settings/sourceServerDeviceList.ts
       - packages/ui/src/lib/remoteConnectionPresentation.ts
     reason: Settings remote device list (RDUX-13) splits the presentational row and pure ordering/search helpers out of the existing SourceServerManagementPanel, and removes the now-unused settings navigation status aggregate from the admitted presentation model; adopting packages/ui/src/settings or packages/ui/src/lib needs a separate module boundary refactor (same pattern as settings-machine-unmanaged-edit).
+  - id: bundled-remote-assets-unmanaged-file
+    rule: unmanaged-new-file
+    paths: [packages/desktop/src/main/bundledRemoteAssets.ts]
+    reason: 随包 remote assets 的功能分支文件位于未接管的 desktop 主进程目录，仅负责解析包内本地 CDN 目录并下发 mockCdnDir；接管整个 desktop 模块需单独边界梳理。
   - id: workflow-share-unmanaged-new-files
     rule: unmanaged-new-file
     paths:

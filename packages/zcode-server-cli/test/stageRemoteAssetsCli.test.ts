@@ -127,6 +127,23 @@ describe("remote asset staging CLI", () => {
     expect(collect).not.toHaveBeenCalled();
   });
 
+  it("runs pnpm through shell on Windows", async () => {
+    const originalPlatform = process.platform;
+    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    try {
+      await runCli(["--linux", "--targets=linux-x64"]);
+    } finally {
+      Object.defineProperty(process, "platform", {
+        value: originalPlatform,
+        configurable: true,
+      });
+    }
+    for (const call of spawn.mock.calls) {
+      expect(call[0]).toBe("pnpm");
+      expect((call[2] as { shell?: boolean } | undefined)?.shell).toBe(true);
+    }
+  });
+
   it("preserves all four targets and environment for the default entry", async () => {
     vi.stubEnv("ZCODE_ENV", undefined);
     await runCli([]);

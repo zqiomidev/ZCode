@@ -27,6 +27,7 @@ export type {
   DesktopLocalApiPermissionResponseInput,
   DesktopLocalApiRuntimeInfo,
   DesktopLocalApiSendMessageInput,
+  DesktopLocalApiSetModelInput,
   DesktopLocalApiServerHandle,
 } from "./contract.js";
 export {

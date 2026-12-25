@@ -1,4 +1,10 @@
-import type { ZCodeTaskMeta, ZCodeTaskMode, ZCodeTaskSnapshot } from "@zcode/shared";
+import type {
+  ModelSelection,
+  ZCodeConfigOption,
+  ZCodeTaskMeta,
+  ZCodeTaskMode,
+  ZCodeTaskSnapshot,
+} from "@zcode/shared";
 
 export interface LocalApiWorkspaceTarget {
   workspacePath: string;
@@ -31,6 +37,11 @@ export interface DesktopLocalApiCancelSessionInput extends LocalApiWorkspaceTarg
   sessionId: string;
 }
 
+export interface DesktopLocalApiSetModelInput extends LocalApiWorkspaceTarget {
+  sessionId: string;
+  modelSelection: ModelSelection;
+}
+
 export interface DesktopLocalApiPermissionResponseInput extends LocalApiWorkspaceTarget {
   sessionId: string;
   requestId: string;
@@ -58,6 +69,7 @@ export interface DesktopLocalApiBackend {
   ): Promise<{ session: ZCodeTaskSnapshot; running: boolean } | null>;
   sendMessage(input: DesktopLocalApiSendMessageInput): Promise<{ sessionId: string; inputId: string }>;
   cancelSession(input: DesktopLocalApiCancelSessionInput): Promise<void>;
+  setModel(input: DesktopLocalApiSetModelInput): Promise<ZCodeConfigOption[]>;
   respondPermission(input: DesktopLocalApiPermissionResponseInput): Promise<boolean>;
   respondElicitation(input: DesktopLocalApiElicitationResponseInput): Promise<boolean>;
 }

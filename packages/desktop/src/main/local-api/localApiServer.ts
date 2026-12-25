@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { modelSelectionSchema, parseModelPickerValue, type ModelSelection } from "@zcode/shared";
 import type {
   DesktopLocalApiBackend,
   DesktopLocalApiConfig,
@@ -138,6 +139,54 @@ function parseTaskMode(value: unknown) {
     throw new LocalApiError(400, "invalid_request", `"mode" is not a supported task mode.`);
   }
   return value as Parameters<DesktopLocalApiBackend["createSession"]>[0]["mode"];
+}
+
+function parseModelSelection(
+  body: Record<string, unknown>,
+  thoughtLevel: string | undefined,
+): ModelSelection {
+  const hasStructured =
+    body.modelSelection !== undefined && body.modelSelection !== null;
+  const hasModelString = body.model !== undefined && body.model !== null;
+  if (hasStructured && (hasModelString || thoughtLevel !== undefined)) {
+    throw new LocalApiError(
+      400,
+      "invalid_request",
+      'Use either "modelSelection" or "model"/"thoughtLevel", not both.',
+    );
+  }
+
+  let selection: ModelSelection;
+  if (hasStructured) {
+    const parsed = modelSelectionSchema.safeParse(body.modelSelection);
+    if (!parsed.success) {
+      throw new LocalApiError(
+        400,
+        "invalid_request",
+        `"modelSelection" is invalid: ${parsed.error.issues.map((issue) => issue.message).join("; ")}`,
+      );
+    }
+    selection = parsed.data;
+  } else {
+    const model = requireString(body.model, "model");
+    try {
+      selection = parseModelPickerValue(model);
+    } catch (error) {
+      throw new LocalApiError(
+        400,
+        "invalid_request",
+        error instanceof Error ? error.message : "Invalid model.",
+      );
+    }
+  }
+
+  if (thoughtLevel !== undefined) {
+    selection = {
+      ...selection,
+      options: { ...(selection.options ?? {}), reasoningLevel: thoughtLevel },
+    };
+  }
+  return selection;
 }
 
 function decodeSessionId(segment: string): string {
@@ -294,6 +343,26 @@ async function handleRequest(
       const target = parseWorkspaceTarget(source);
       await options.backend.cancelSession({ ...target, sessionId });
       sendJson(response, 200, { ok: true, sessionId });
+      return;
+    }
+    if (segments.length === 4 && segments[3] === "model") {
+      if (method !== "POST") {
+        throw new LocalApiError(
+          405,
+          "method_not_allowed",
+          "Use POST /v1/sessions/:sessionId/model.",
+        );
+      }
+      const body = await readJsonBody(request);
+      const target = parseWorkspaceTarget(body);
+      const thoughtLevel = optionalString(body.thoughtLevel, "thoughtLevel");
+      const modelSelection = parseModelSelection(body, thoughtLevel);
+      const configOptions = await options.backend.setModel({
+        ...target,
+        sessionId,
+        modelSelection,
+      });
+      sendJson(response, 200, { ok: true, sessionId, configOptions });
       return;
     }
     if (segments.length === 4 && segments[3] === "permissions") {

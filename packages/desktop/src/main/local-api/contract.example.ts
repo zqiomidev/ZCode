@@ -10,6 +10,15 @@ export async function exampleDesktopLocalApi(
   const sessions = await backend.listSessions({ workspacePath, limit: 20 });
   if (sessions[0]) {
     await backend.getSession({ workspacePath, sessionId: sessions[0].taskId });
+    await backend.setModel({
+      workspacePath,
+      sessionId: sessions[0].taskId,
+      modelSelection: {
+        providerId: "zai-standard-api",
+        modelId: "GLM-5.4",
+        options: { reasoningLevel: "max" },
+      },
+    });
     return;
   }
   const created = await backend.createSession({

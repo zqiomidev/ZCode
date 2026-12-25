@@ -54,6 +54,7 @@
 | `GET /v1/sessions/:sessionId?workspacePath=...&workspaceIdentity=...&messageLimit=...` | 读取会话快照与是否运行中 |
 | `POST /v1/sessions/:sessionId/messages` | 发送消息到已有会话（先恢复会话再提交） |
 | `POST /v1/sessions/:sessionId/cancel` | 停止当前生成 |
+| `POST /v1/sessions/:sessionId/model` | 切换会话模型与思考档位 |
 | `POST /v1/sessions/:sessionId/permissions` | 应答快照中 `runtime.pendingPermissions` 的权限请求 |
 | `POST /v1/sessions/:sessionId/elicitations` | 应答快照中 `runtime.pendingElicitations` 的提问请求 |
 
@@ -62,6 +63,13 @@
 
 `POST /v1/sessions/:sessionId/messages` 请求字段：`workspacePath`（必填）、`workspaceIdentity?`、
 `content`（必填非空）、`inputId?`。返回 `{ sessionId, inputId }`（HTTP 202）。
+
+`POST /v1/sessions/:sessionId/model` 请求字段：`workspacePath`（必填）、`workspaceIdentity?`，以及
+以下二选一：
+- `modelSelection`: `{ providerId, modelId, options?: { reasoningLevel? } }`
+- `model`: `providerId/modelId` 或 `providerId/modelId$<reasoningLevel>`，可配合 `thoughtLevel?`
+
+返回 `{ ok: true, sessionId, configOptions }`，其中 `configOptions` 为切换后的权威配置列表。
 
 `GET /v1/sessions/:sessionId` 返回 `{ session: ZCodeTaskSnapshot, running: boolean }`；
 不存在返回 404。会话运行状态通过 task service 的 active task 集合判断，客户端可轮询直到 `running=false`。
@@ -92,10 +100,24 @@ curl -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"workspacePath":"D:/Workplace/Codes/ZCode","content":"继续"}' \
   "$BASE/v1/sessions/<sessionId>/messages"
+
+curl -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"workspacePath":"D:/Workplace/Codes/ZCode","model":"zai-standard-api/GLM-5.4","thoughtLevel":"max"}' \
+  "$BASE/v1/sessions/<sessionId>/model"
 ```
 
 注意：`127.0.0.1` 同样必须携带 `Authorization: Bearer <token>`；没有 query/cookie 鉴权旁路。
 `running=false` 表示当前轮次结束，可再次读取快照获取完整回复。
+
+## 已支持与限制
+
+已支持：会话列表与快照读取（含消息、运行态、待审批权限与提问）、创建会话并发送首条消息、
+向已有会话发送文本消息、停止生成、模型与思考档位切换、权限选项审批、提问应答。
+
+暂不提供：实时事件流（SSE/WebSocket，当前需轮询）、附件/图片消息、模型目录与账户登录管理、
+会话重命名/删除/归档/置顶/分叉/导航、远程 workspace（SSH/WSL）定向路由；
+`GET` 快照中的 `configOptions` 已列出当前可用模型与档位，可作为模型切换的输入来源。
 
 ## 安全规则
 

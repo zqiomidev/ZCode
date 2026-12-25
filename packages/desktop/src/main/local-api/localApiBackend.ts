@@ -9,6 +9,7 @@ import type {
   DesktopLocalApiListSessionsInput,
   DesktopLocalApiPermissionResponseInput,
   DesktopLocalApiSendMessageInput,
+  DesktopLocalApiSetModelInput,
 } from "./contract.js";
 
 export type WithDesktopLocalApiHostServices = <T>(
@@ -113,6 +114,19 @@ export function createDesktopLocalApiBackend(options: {
     async cancelSession(input: DesktopLocalApiCancelSessionInput) {
       await withServices(async (services) => {
         await services.zcodeTaskService.stopGeneration(taskScope(input));
+      });
+    },
+
+    async setModel(input: DesktopLocalApiSetModelInput) {
+      return withServices(async (services) => {
+        const taskService = services.zcodeTaskService;
+        const target = taskScope(input);
+        await taskService.resumeTask(target);
+        return taskService.setModel({
+          taskId: input.sessionId,
+          traceId: randomUUID(),
+          modelSelection: input.modelSelection,
+        });
       });
     },
 

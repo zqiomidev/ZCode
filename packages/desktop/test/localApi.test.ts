@@ -36,6 +36,7 @@ function createFakeBackend() {
     inputId: "i1",
   }));
   const cancelSession = vi.fn<DesktopLocalApiBackend["cancelSession"]>(async () => {});
+  const setModel = vi.fn<DesktopLocalApiBackend["setModel"]>(async () => []);
   const respondPermission = vi.fn<DesktopLocalApiBackend["respondPermission"]>(async () => true);
   const respondElicitation = vi.fn<DesktopLocalApiBackend["respondElicitation"]>(async () => true);
   return {
@@ -45,6 +46,7 @@ function createFakeBackend() {
       getSession,
       sendMessage,
       cancelSession,
+      setModel,
       respondPermission,
       respondElicitation,
     } satisfies DesktopLocalApiBackend,
@@ -54,6 +56,7 @@ function createFakeBackend() {
       getSession,
       sendMessage,
       cancelSession,
+      setModel,
       respondPermission,
       respondElicitation,
     },
@@ -300,6 +303,36 @@ describe("desktop local API HTTP server", () => {
       workspacePath: "/workspace",
     });
 
+    const model = await fetch(`${base}/v1/sessions/s1/model`, {
+      method: "POST",
+      headers: { ...authHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({
+        workspacePath: "/workspace",
+        model: "zai-standard-api/GLM-5.4$max",
+      }),
+    });
+    expect(model.status).toBe(200);
+    expect(mocks.setModel).toHaveBeenCalledWith({
+      sessionId: "s1",
+      workspacePath: "/workspace",
+      modelSelection: {
+        providerId: "zai-standard-api",
+        modelId: "GLM-5.4",
+        options: { reasoningLevel: "max" },
+      },
+    });
+
+    const ambiguousModel = await fetch(`${base}/v1/sessions/s1/model`, {
+      method: "POST",
+      headers: { ...authHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({
+        workspacePath: "/workspace",
+        model: "zai-standard-api/GLM-5.4",
+        modelSelection: { providerId: "zai-standard-api", modelId: "GLM-5.4" },
+      }),
+    });
+    expect(ambiguousModel.status).toBe(400);
+
     const unknown = await fetch(`${base}/v1/nope`, { headers: authHeaders() });
     expect(unknown.status).toBe(404);
     const wrongMethod = await fetch(`${base}/v1/health`, {
@@ -415,6 +448,10 @@ describe("desktop local API backend", () => {
       stopGeneration: vi.fn(async () => {
         calls.push("stopGeneration");
       }),
+      setModel: vi.fn(async () => {
+        calls.push("setModel");
+        return [{ id: "model", currentValue: "zai-standard-api/GLM-5.4" }];
+      }),
       respondPermission: vi.fn(async () => true),
       respondElicitation: vi.fn(async () => true),
     };
@@ -486,6 +523,39 @@ describe("desktop local API backend", () => {
       traceId: "input-1",
       content: "next step",
       clientMode: "web-remote-replayable",
+    });
+  });
+
+  it("resumes before switching model and returns authoritative config options", async () => {
+    const { services, taskService, calls } = createFakeServices();
+    const backend = createBackend(services);
+
+    const configOptions = await backend.setModel({
+      workspacePath: "/workspace",
+      workspaceIdentity: "local:/workspace",
+      sessionId: "task-1",
+      modelSelection: {
+        providerId: "zai-standard-api",
+        modelId: "GLM-5.4",
+        options: { reasoningLevel: "max" },
+      },
+    });
+
+    expect(configOptions).toEqual([{ id: "model", currentValue: "zai-standard-api/GLM-5.4" }]);
+    expect(calls).toEqual(["resumeTask", "setModel"]);
+    expect(taskService.resumeTask).toHaveBeenCalledWith({
+      taskId: "task-1",
+      workspacePath: "/workspace",
+      workspaceIdentity: "local:/workspace",
+    });
+    expect(taskService.setModel).toHaveBeenCalledWith({
+      taskId: "task-1",
+      traceId: expect.any(String),
+      modelSelection: {
+        providerId: "zai-standard-api",
+        modelId: "GLM-5.4",
+        options: { reasoningLevel: "max" },
+      },
     });
   });
 

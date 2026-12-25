@@ -6,6 +6,7 @@ import type {
   ZCodeTaskSnapshot,
 } from "@zcode/shared";
 import type { DesktopLocalApiAutomationBackend } from "./automationContract.js";
+import type { DesktopLocalApiProjectBackend } from "./projectContract.js";
 import type { LocalApiWorkspaceTarget } from "./workspaceContract.js";
 
 export type {
@@ -13,13 +14,41 @@ export type {
   DesktopLocalApiAutomationBackend,
   DesktopLocalApiCreateAutomationInput,
   DesktopLocalApiDeleteAutomationRunInput,
+  DesktopLocalApiRestartAutomationResult,
+  DesktopLocalApiRunAutomationNowResult,
   DesktopLocalApiSetAutomationEnabledInput,
   DesktopLocalApiUpdateAutomationInput,
 } from "./automationContract.js";
-export type { LocalApiWorkspaceTarget } from "./workspaceContract.js";
+export type {
+  DesktopLocalApiProjectBackend,
+  DesktopLocalApiProjectInfo,
+  DesktopLocalApiProjectRoot,
+  DesktopLocalApiPrimaryRootStatus,
+} from "./projectContract.js";
+export type {
+  LocalApiWorkspaceTarget,
+  ResolvedLocalApiWorkspaceTarget,
+} from "./workspaceContract.js";
 
-export interface DesktopLocalApiListSessionsInput extends LocalApiWorkspaceTarget {
-  limit?: number;
+export type DesktopLocalApiSessionState =
+  | "running"
+  | "waiting_for_user"
+  | "completed"
+  | "error"
+  | "idle";
+
+export type DesktopLocalApiTaskMeta = ZCodeTaskMeta & {
+  projectId?: string;
+};
+
+export type DesktopLocalApiSessionSnapshot = Omit<ZCodeTaskSnapshot, "meta"> & {
+  meta: DesktopLocalApiTaskMeta;
+};
+
+export interface DesktopLocalApiGetSessionResult {
+  session: DesktopLocalApiSessionSnapshot;
+  running: boolean;
+  state: DesktopLocalApiSessionState;
 }
 
 export interface DesktopLocalApiCreateSessionInput extends LocalApiWorkspaceTarget {
@@ -27,6 +56,7 @@ export interface DesktopLocalApiCreateSessionInput extends LocalApiWorkspaceTarg
   model?: string;
   thoughtLevel?: string;
   content?: string;
+  idempotencyKey?: string;
 }
 
 export interface DesktopLocalApiGetSessionInput extends LocalApiWorkspaceTarget {
@@ -67,13 +97,13 @@ export interface DesktopLocalApiElicitationResponseInput extends LocalApiWorkspa
  * Host 服务访问器转发到窗口 Host，不自行持有会话状态。
  */
 export interface DesktopLocalApiSessionBackend {
-  listSessions(input: DesktopLocalApiListSessionsInput): Promise<ZCodeTaskMeta[]>;
+  listSessions(input: LocalApiWorkspaceTarget): Promise<DesktopLocalApiTaskMeta[]>;
   createSession(
     input: DesktopLocalApiCreateSessionInput,
-  ): Promise<{ session: ZCodeTaskMeta; prompt?: { inputId: string } }>;
+  ): Promise<{ session: DesktopLocalApiTaskMeta; prompt?: { inputId: string } }>;
   getSession(
     input: DesktopLocalApiGetSessionInput,
-  ): Promise<{ session: ZCodeTaskSnapshot; running: boolean } | null>;
+  ): Promise<DesktopLocalApiGetSessionResult | null>;
   sendMessage(
     input: DesktopLocalApiSendMessageInput,
   ): Promise<{ sessionId: string; inputId: string }>;
@@ -84,7 +114,8 @@ export interface DesktopLocalApiSessionBackend {
 }
 
 export type DesktopLocalApiBackend = DesktopLocalApiSessionBackend &
-  DesktopLocalApiAutomationBackend;
+  DesktopLocalApiAutomationBackend &
+  DesktopLocalApiProjectBackend;
 
 export interface DesktopLocalApiConfig {
   enabled: boolean;

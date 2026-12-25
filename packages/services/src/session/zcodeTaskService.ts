@@ -211,6 +211,8 @@ export interface IZCodeTaskService {
     additionalDirectories?: string[];
     workspacePath: string;
     workspaceIdentity?: string;
+    /** Host 创建回执幂等键；重试复用同一 sessionId，不重复创建会话。 */
+    creationCommand?: { clientId: string; commandId: string };
     provider?: ZCodeProvider;
     mode?: ZCodeTaskMode;
     /** 正式模型选择；产品提交边界固定后不再拆成 model/thoughtLevel。 */

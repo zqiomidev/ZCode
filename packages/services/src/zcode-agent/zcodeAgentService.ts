@@ -6206,7 +6206,22 @@ export function createZCodeAgentService(
         return { status: "duplicate" as const };
       }
       await dispatch(claimed);
-      return { status: "queued" as const };
+      try {
+        const run = (
+          await automationService.listRuns(params.automationId, {
+            workspacePath: params.workspacePath,
+            workspaceIdentity: params.workspaceIdentity,
+          })
+        ).find((item) => item.runId === claimed.run.runId);
+        return {
+          status: "queued" as const,
+          runId: claimed.run.runId,
+          ...(run?.sessionId ? { sessionId: run.sessionId } : {}),
+        };
+      } catch {
+        // run 已成功派发；查询历史失败不能覆盖 queued 事实，调用方仍可用 runId 轮询运行历史。
+        return { status: "queued" as const, runId: claimed.run.runId };
+      }
     },
 
     async listAutomationRuns(params: ZCodeAgentAutomationIdParams) {

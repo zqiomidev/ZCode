@@ -46,17 +46,29 @@ export function optionalString(value: unknown, field: string): string | undefine
   return value.trim() || undefined;
 }
 
-export function parsePositiveInt(value: unknown, field: string, max?: number): number | undefined {
-  if (value === undefined || value === null || value === "") return undefined;
-  const parsed = typeof value === "number" ? value : Number(value);
-  if (!Number.isInteger(parsed) || parsed <= 0) {
-    throw new LocalApiError(400, "invalid_request", `"${field}" must be a positive integer.`);
-  }
-  return max !== undefined ? Math.min(parsed, max) : parsed;
-}
-
 function hasOwn(source: Record<string, unknown>, field: string): boolean {
   return Object.prototype.hasOwnProperty.call(source, field);
+}
+
+export function assertAllowedFields(
+  source: Record<string, unknown>,
+  allowed: readonly string[],
+  label = "body",
+): void {
+  const allowedSet = new Set(allowed);
+  for (const key of Object.keys(source)) {
+    if (!allowedSet.has(key)) {
+      throw new LocalApiError(400, "invalid_request", `Unknown ${label} field "${key}".`);
+    }
+  }
+}
+
+export function hasWorkspaceSelector(source: Record<string, unknown>): boolean {
+  return (
+    typeof source.workspacePath === "string" ||
+    typeof source.workspaceIdentity === "string" ||
+    typeof source.projectId === "string"
+  );
 }
 
 function parseRequiredInteger(
@@ -97,22 +109,130 @@ export function parseOptionalBoolean(value: unknown, field: string): boolean | u
   return parseBoolean(value, field);
 }
 
-export function parseWorkspaceTarget(source: Record<string, unknown>) {
-  const workspacePath = requireString(source.workspacePath, "workspacePath");
+export function parseWorkspaceTarget(source: Record<string, unknown>): LocalApiWorkspaceTarget {
+  const workspacePath = optionalString(source.workspacePath, "workspacePath");
   const workspaceIdentity = optionalString(source.workspaceIdentity, "workspaceIdentity");
+  const projectId = optionalString(source.projectId, "projectId");
+  if (!workspacePath && !projectId) {
+    throw new LocalApiError(400, "invalid_request", '"workspacePath" or "projectId" is required.');
+  }
   return {
-    workspacePath,
+    ...(workspacePath ? { workspacePath } : {}),
     ...(workspaceIdentity ? { workspaceIdentity } : {}),
+    ...(projectId ? { projectId } : {}),
   };
 }
 
-export function parseWorkspaceTargetFromBodyOrQuery(
-  body: Record<string, unknown>,
-  url: URL,
-): LocalApiWorkspaceTarget {
-  const source =
-    typeof body.workspacePath === "string" ? body : Object.fromEntries(url.searchParams.entries());
-  return parseWorkspaceTarget(source);
+export function parseOptionalQueryInt(
+  value: string | undefined,
+  field: string,
+  options: { min?: number; max?: number } = {},
+): number | undefined {
+  if (value === undefined || value === "") return undefined;
+  return parseRequiredInteger(Number(value), field, options);
+}
+
+export function parsePaginationQuery(
+  source: Record<string, unknown>,
+  options: { defaultLimit?: number; maxLimit?: number } = {},
+): { limit: number; cursor?: string } {
+  const defaultLimit = options.defaultLimit ?? 200;
+  const maxLimit = options.maxLimit ?? 500;
+  const limitRaw = source.limit;
+  const limit =
+    limitRaw === undefined || limitRaw === null || limitRaw === ""
+      ? defaultLimit
+      : parseRequiredInteger(typeof limitRaw === "number" ? limitRaw : Number(limitRaw), "limit", {
+          min: 1,
+          max: maxLimit,
+        });
+  const cursor = optionalString(source.cursor, "cursor");
+  return {
+    limit,
+    ...(cursor ? { cursor } : {}),
+  };
+}
+
+export function parseElicitationContent(value: unknown): Record<string, unknown> | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new LocalApiError(400, "invalid_request", '"content" must be a JSON object.');
+  }
+  const record = value as Record<string, unknown>;
+  const content: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(record)) {
+    if (key === "answers") {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        throw new LocalApiError(400, "invalid_request", '"content.answers" must be an object.');
+      }
+      const answers: Record<string, string | string[]> = {};
+      for (const [question, answer] of Object.entries(entry as Record<string, unknown>)) {
+        if (typeof answer === "string") {
+          answers[question] = answer;
+        } else if (Array.isArray(answer) && answer.every((item) => typeof item === "string")) {
+          answers[question] = answer;
+        } else {
+          throw new LocalApiError(
+            400,
+            "invalid_request",
+            '"content.answers" values must be strings or string arrays.',
+          );
+        }
+      }
+      content.answers = answers;
+      continue;
+    }
+    if (key === "annotations") {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        throw new LocalApiError(400, "invalid_request", '"content.annotations" must be an object.');
+      }
+      const annotations: Record<string, { preview?: string; notes?: string }> = {};
+      for (const [question, raw] of Object.entries(entry as Record<string, unknown>)) {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          throw new LocalApiError(
+            400,
+            "invalid_request",
+            '"content.annotations" values must be objects.',
+          );
+        }
+        const annotation = raw as Record<string, unknown>;
+        assertAllowedFields(annotation, ["preview", "notes"], "content.annotations value");
+        if (
+          (annotation.preview !== undefined && typeof annotation.preview !== "string") ||
+          (annotation.notes !== undefined && typeof annotation.notes !== "string")
+        ) {
+          throw new LocalApiError(
+            400,
+            "invalid_request",
+            '"content.annotations" preview/notes must be strings.',
+          );
+        }
+        annotations[question] = {
+          ...(typeof annotation.preview === "string" ? { preview: annotation.preview } : {}),
+          ...(typeof annotation.notes === "string" ? { notes: annotation.notes } : {}),
+        };
+      }
+      content.annotations = annotations;
+      continue;
+    }
+    if (key === "answer" || /^answer_\d+$/.test(key)) {
+      const answer = entry;
+      if (
+        typeof answer !== "string" &&
+        !(Array.isArray(answer) && answer.every((item) => typeof item === "string"))
+      ) {
+        throw new LocalApiError(
+          400,
+          "invalid_request",
+          `"content.${key}" must be a string or string array.`,
+        );
+      }
+      content[key] = answer;
+      continue;
+    }
+    throw new LocalApiError(400, "invalid_request", `Unknown content field "${key}".`);
+  }
+  return content;
 }
 
 export function parseTaskMode(value: unknown): ZCodeTaskMode | undefined {
@@ -128,7 +248,15 @@ function parseRequiredTaskMode(value: unknown): ZCodeTaskMode {
 }
 
 export function parseScheduleRule(value: unknown): ZCodeAutomationScheduleRule {
-  const parsed = zcodeAutomationScheduleRuleSchema.safeParse(value);
+  // anchorAt 由 AutomationService 按服务端真实时间重写；调用方无需猜测锚点，缺省时补占位值再校验。
+  const input =
+    value &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    !hasOwn(value as Record<string, unknown>, "anchorAt")
+      ? { ...(value as Record<string, unknown>), anchorAt: 0 }
+      : value;
+  const parsed = zcodeAutomationScheduleRuleSchema.safeParse(input);
   if (!parsed.success) {
     throw new LocalApiError(
       400,

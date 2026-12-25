@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
-import type { IServiceAccessor } from "@zcode/services";
-import type { IZCodeAgentService } from "@zcode/services";
+import type {
+  IServiceAccessor,
+  IZCodeAgentService,
+  VirtualProject as ServiceVirtualProject,
+} from "@zcode/services";
 import type {
   DesktopLocalApiAutomationIdInput,
   DesktopLocalApiBackend,
@@ -10,49 +13,87 @@ import type {
   DesktopLocalApiDeleteAutomationRunInput,
   DesktopLocalApiElicitationResponseInput,
   DesktopLocalApiGetSessionInput,
-  DesktopLocalApiListSessionsInput,
+  DesktopLocalApiGetSessionResult,
   DesktopLocalApiPermissionResponseInput,
   DesktopLocalApiSendMessageInput,
+  DesktopLocalApiSessionState,
+  DesktopLocalApiSessionSnapshot,
   DesktopLocalApiSetAutomationEnabledInput,
   DesktopLocalApiSetModelInput,
+  DesktopLocalApiTaskMeta,
   DesktopLocalApiUpdateAutomationInput,
+  ResolvedLocalApiWorkspaceTarget,
 } from "./contract.js";
+import { LocalApiError } from "./localApiError.js";
+import { mapLocalApiError } from "./localApiErrorMapping.js";
+import { readTaskProjectIds, resolveLocalApiWorkspaceTarget } from "./localApiWorkspace.js";
 
 export type WithDesktopLocalApiHostServices = <T>(
   work: (services: IServiceAccessor) => Promise<T>,
 ) => Promise<T>;
 
-function workspaceScope(input: { workspacePath: string; workspaceIdentity?: string }) {
+const LOCAL_API_CLIENT_ID = "desktop-local-api";
+
+function workspaceScope(target: ResolvedLocalApiWorkspaceTarget) {
   return {
-    workspacePath: input.workspacePath,
-    ...(input.workspaceIdentity ? { workspaceIdentity: input.workspaceIdentity } : {}),
+    workspacePath: target.workspacePath,
+    ...(target.workspaceIdentity ? { workspaceIdentity: target.workspaceIdentity } : {}),
   };
 }
 
-function taskScope(input: {
-  sessionId: string;
-  workspacePath: string;
-  workspaceIdentity?: string;
-}) {
+function taskScope(target: ResolvedLocalApiWorkspaceTarget, sessionId: string) {
   return {
-    taskId: input.sessionId,
-    ...workspaceScope(input),
+    taskId: sessionId,
+    ...workspaceScope(target),
   };
 }
 
 async function findAutomation(
   agentService: IZCodeAgentService,
+  target: ResolvedLocalApiWorkspaceTarget,
   input: DesktopLocalApiAutomationIdInput,
 ) {
-  const automations = await agentService.listAutomations(workspaceScope(input));
+  const automations = await agentService.listAutomations(workspaceScope(target));
   return automations.find((automation) => automation.automationId === input.automationId) ?? null;
 }
 
-function automationIdScope(input: DesktopLocalApiAutomationIdInput) {
+function automationIdScope(
+  target: ResolvedLocalApiWorkspaceTarget,
+  input: DesktopLocalApiAutomationIdInput,
+) {
   return {
     automationId: input.automationId,
-    ...workspaceScope(input),
+    ...workspaceScope(target),
   };
+}
+
+function deriveSessionState(
+  snapshot: DesktopLocalApiSessionSnapshot,
+  activeIds: readonly string[],
+  sessionId: string,
+): { running: boolean; state: DesktopLocalApiSessionState } {
+  const pendingPermissions = snapshot.runtime?.pendingPermissions?.length ?? 0;
+  const pendingElicitations = snapshot.runtime?.pendingElicitations?.length ?? 0;
+  const waitingForUser = pendingPermissions + pendingElicitations > 0;
+  const active =
+    activeIds.includes(sessionId) ||
+    snapshot.meta?.status === "running" ||
+    snapshot.runtime?.activeTurnKind !== undefined;
+  const running = active || waitingForUser;
+  const state: DesktopLocalApiSessionState = waitingForUser
+    ? "waiting_for_user"
+    : active
+      ? "running"
+      : snapshot.meta?.status === "error" || snapshot.meta?.lastError
+        ? "error"
+        : snapshot.meta?.status === "completed"
+          ? "completed"
+          : "idle";
+  return { running, state };
+}
+
+function withProjectId(meta: DesktopLocalApiTaskMeta, projectId?: string): DesktopLocalApiTaskMeta {
+  return projectId ? { ...meta, projectId } : meta;
 }
 
 export function createDesktopLocalApiBackend(options: {
@@ -60,67 +101,143 @@ export function createDesktopLocalApiBackend(options: {
 }): DesktopLocalApiBackend {
   const { withServices } = options;
 
+  async function activeProjects(services: IServiceAccessor): Promise<ServiceVirtualProject[]> {
+    const projectService = services.projectService;
+    if (!projectService) return [];
+    return (await projectService.readProjects()).filter((project) => !project.deleted);
+  }
+
   return {
-    async listSessions(input: DesktopLocalApiListSessionsInput) {
+    async listProjects() {
       return withServices(async (services) => {
-        const tasks = await services.zcodeTaskService.listTasks(workspaceScope(input));
-        return input.limit !== undefined ? tasks.slice(0, input.limit) : tasks;
+        const projects = await activeProjects(services);
+        return projects.map((project) => {
+          const primary = project.roots.find((root) => root.isPrimary) ?? project.roots[0];
+          return {
+            projectId: project.id,
+            name: project.name,
+            hostId: project.hostId,
+            pinned: project.pinned,
+            workspacePath: primary?.rootPath ?? null,
+            ...(project.primaryRootStatus ? { primaryRootStatus: project.primaryRootStatus } : {}),
+            roots: project.roots.map((root) => ({
+              rootPath: root.rootPath,
+              isPrimary: root.isPrimary,
+              position: root.position,
+            })),
+          };
+        });
+      });
+    },
+
+    async listSessions(input) {
+      return withServices(async (services) => {
+        const target = await resolveLocalApiWorkspaceTarget(services, input);
+        const [tasks, projectIdByTask] = await Promise.all([
+          services.zcodeTaskService.listTasks(workspaceScope(target)),
+          readTaskProjectIds(services),
+        ]);
+        return tasks.map((task) =>
+          withProjectId(task, projectIdByTask.get(task.taskId) ?? target.projectId),
+        );
       });
     },
 
     async createSession(input: DesktopLocalApiCreateSessionInput) {
       return withServices(async (services) => {
         const taskService = services.zcodeTaskService;
+        const target = await resolveLocalApiWorkspaceTarget(services, input);
+        const idempotencyKey = input.idempotencyKey?.trim() || undefined;
         const task = await taskService.createTask({
-          ...workspaceScope(input),
-          // 无界面 API 创建空会话后会立即发送首条输入，需让 V4 输入接纳先持久化 session 主记录，
-          // 否则 session_input 外键会先于 session 主记录写入而失败。
-          deferPersistenceUntilFirstPrompt: true,
+          ...workspaceScope(target),
+          ...(target.projectId ? { projectId: target.projectId } : {}),
+          ...(idempotencyKey
+            ? {
+                // 幂等键作为 V4 全局创建命令与 Host 创建回执的键；重试复用同一 sessionId。
+                v4Create: true,
+                creationCommand: {
+                  clientId: LOCAL_API_CLIENT_ID,
+                  commandId: idempotencyKey,
+                },
+              }
+            : {
+                // 无界面 API 创建空会话后会立即发送首条输入，需让 V4 输入接纳先持久化 session 主记录，
+                // 否则 session_input 外键会先于 session 主记录写入而失败。
+                deferPersistenceUntilFirstPrompt: true,
+              }),
           ...(input.mode ? { mode: input.mode } : {}),
           ...(input.model ? { model: input.model } : {}),
           ...(input.thoughtLevel ? { thoughtLevel: input.thoughtLevel } : {}),
         });
+        const session = withProjectId(task, target.projectId);
         const content = input.content?.trim();
         if (!content) {
-          return { session: task };
+          return { session };
         }
-        const inputId = randomUUID();
-        await taskService.sendPrompt({
-          taskId: task.taskId,
-          traceId: inputId,
-          content,
-          clientMode: "web-remote-replayable",
-        });
-        return { session: task, prompt: { inputId } };
+        const inputId = idempotencyKey ?? randomUUID();
+        try {
+          await taskService.sendPrompt({
+            taskId: task.taskId,
+            traceId: inputId,
+            content,
+            clientMode: "web-remote-replayable",
+          });
+        } catch (error) {
+          // 会话已创建但首条输入未被接受时保留 sessionId，同时保留底层 400/409 等稳定错误语义。
+          const mapped = mapLocalApiError(error);
+          const details = { sessionId: task.taskId, inputId };
+          if (mapped.status === 500) {
+            throw new LocalApiError(
+              500,
+              "session_prompt_failed",
+              "Session was created but the first prompt was not accepted.",
+              details,
+            );
+          }
+          throw new LocalApiError(mapped.status, mapped.code, mapped.message, details);
+        }
+        return { session, prompt: { inputId } };
       });
     },
 
     async getSession(input: DesktopLocalApiGetSessionInput) {
       return withServices(async (services) => {
         const taskService = services.zcodeTaskService;
-        const scope = workspaceScope(input);
-        const snapshot = await taskService.getTaskSnapshot({
-          ...taskScope(input),
-          clientMode: "web-remote-replayable",
-          ...(input.messageLimit !== undefined ? { messageLimit: input.messageLimit } : {}),
-        });
+        const target = await resolveLocalApiWorkspaceTarget(services, input);
+        const scope = workspaceScope(target);
+        const mappedProjectId = target.projectId
+          ? Promise.resolve(undefined)
+          : readTaskProjectIds(services).then((map) => map.get(input.sessionId));
+        const [snapshot, projectIdFromTree] = await Promise.all([
+          taskService.getTaskSnapshot({
+            ...taskScope(target, input.sessionId),
+            clientMode: "web-remote-replayable",
+            ...(input.messageLimit !== undefined ? { messageLimit: input.messageLimit } : {}),
+          }),
+          mappedProjectId,
+        ]);
         if (!snapshot) return null;
-        let running = false;
+        const projectId = target.projectId ?? projectIdFromTree;
+        const session = {
+          ...snapshot,
+          meta: withProjectId(snapshot.meta, projectId),
+        } as DesktopLocalApiSessionSnapshot;
+        let activeIds: string[] = [];
         try {
-          const activeIds = await taskService.listActiveTaskIds(scope);
-          running = activeIds.includes(input.sessionId);
+          activeIds = await taskService.listActiveTaskIds(scope);
         } catch {
-          running = false;
+          activeIds = [];
         }
-        return { session: snapshot, running };
+        const { running, state } = deriveSessionState(session, activeIds, input.sessionId);
+        return { session, running, state } satisfies DesktopLocalApiGetSessionResult;
       });
     },
 
     async sendMessage(input: DesktopLocalApiSendMessageInput) {
       return withServices(async (services) => {
         const taskService = services.zcodeTaskService;
-        const target = taskScope(input);
-        await taskService.resumeTask(target);
+        const target = await resolveLocalApiWorkspaceTarget(services, input);
+        await taskService.resumeTask(taskScope(target, input.sessionId));
         const inputId = input.inputId ?? randomUUID();
         await taskService.sendPrompt({
           taskId: input.sessionId,
@@ -134,15 +251,19 @@ export function createDesktopLocalApiBackend(options: {
 
     async cancelSession(input: DesktopLocalApiCancelSessionInput) {
       await withServices(async (services) => {
-        await services.zcodeTaskService.stopGeneration(taskScope(input));
+        const target = await resolveLocalApiWorkspaceTarget(services, input);
+        const scope = taskScope(target, input.sessionId);
+        // 冷会话直接发送 stop 会在 CommandInbox 命中 sessionNotFound；先恢复校验存在性再停止。
+        await services.zcodeTaskService.resumeTask(scope);
+        await services.zcodeTaskService.stopGeneration(scope);
       });
     },
 
     async setModel(input: DesktopLocalApiSetModelInput) {
       return withServices(async (services) => {
         const taskService = services.zcodeTaskService;
-        const target = taskScope(input);
-        await taskService.resumeTask(target);
+        const target = await resolveLocalApiWorkspaceTarget(services, input);
+        await taskService.resumeTask(taskScope(target, input.sessionId));
         return taskService.setModel({
           taskId: input.sessionId,
           traceId: randomUUID(),
@@ -154,17 +275,26 @@ export function createDesktopLocalApiBackend(options: {
     async respondPermission(input: DesktopLocalApiPermissionResponseInput) {
       return withServices(async (services) => {
         const taskService = services.zcodeTaskService;
+        const target = await resolveLocalApiWorkspaceTarget(services, input);
+        const scope = taskScope(target, input.sessionId);
         const snapshot = await taskService.getTaskSnapshot({
-          ...taskScope(input),
+          ...scope,
           clientMode: "web-remote-replayable",
         });
-        const request = snapshot?.runtime?.pendingPermissions?.find(
+        if (!snapshot) {
+          throw new LocalApiError(
+            404,
+            "session_not_found",
+            `Session not found: ${input.sessionId}`,
+          );
+        }
+        const request = snapshot.runtime?.pendingPermissions?.find(
           (item) => item.requestId === input.requestId,
         );
         const option = request?.options.find((item) => item.optionId === input.optionId);
         if (!option) return false;
         return taskService.respondPermission({
-          ...taskScope(input),
+          ...scope,
           requestId: input.requestId,
           optionId: input.optionId,
           response: option.response,
@@ -174,8 +304,27 @@ export function createDesktopLocalApiBackend(options: {
 
     async respondElicitation(input: DesktopLocalApiElicitationResponseInput) {
       return withServices(async (services) => {
-        return services.zcodeTaskService.respondElicitation({
-          ...taskScope(input),
+        const taskService = services.zcodeTaskService;
+        const target = await resolveLocalApiWorkspaceTarget(services, input);
+        const scope = taskScope(target, input.sessionId);
+        const snapshot = await taskService.getTaskSnapshot({
+          ...scope,
+          clientMode: "web-remote-replayable",
+        });
+        if (!snapshot) {
+          throw new LocalApiError(
+            404,
+            "session_not_found",
+            `Session not found: ${input.sessionId}`,
+          );
+        }
+        // 与权限回执保持一致：只有当前快照确实挂起该请求才提交；避免 CLI 幂等 no-op 把已结束提问伪装成 200。
+        const pending = snapshot.runtime?.pendingElicitations?.find(
+          (item) => item.requestId === input.requestId,
+        );
+        if (!pending) return false;
+        return taskService.respondElicitation({
+          ...scope,
           requestId: input.requestId,
           action: input.action,
           ...(input.content ? { content: input.content } : {}),
@@ -186,20 +335,26 @@ export function createDesktopLocalApiBackend(options: {
 
     async listAutomations(input) {
       return withServices(async (services) => {
-        return services.zcodeAgentService.listAutomations(workspaceScope(input));
+        const target = await resolveLocalApiWorkspaceTarget(services, input);
+        return services.zcodeAgentService.listAutomations(workspaceScope(target));
       });
     },
 
     async getAutomation(input) {
       return withServices(async (services) => {
-        return findAutomation(services.zcodeAgentService, input);
+        const target = await resolveLocalApiWorkspaceTarget(services, input);
+        return findAutomation(services.zcodeAgentService, target, input);
       });
     },
 
     async createAutomation(input: DesktopLocalApiCreateAutomationInput) {
       return withServices(async (services) => {
+        const target = await resolveLocalApiWorkspaceTarget(services, input);
+        const recurring =
+          input.recurring ?? (input.relativeDelayMinutes !== undefined ? false : undefined);
         return services.zcodeAgentService.createAutomation({
-          ...workspaceScope(input),
+          ...workspaceScope(target),
+          ...(target.projectId ? { projectId: target.projectId } : {}),
           title: input.title,
           cronExpr: input.cronExpr,
           prompt: input.prompt,
@@ -208,7 +363,7 @@ export function createDesktopLocalApiBackend(options: {
             : {}),
           ...(input.modelSelection ? { modelSelection: input.modelSelection } : {}),
           ...(input.mode ? { mode: input.mode } : {}),
-          ...(input.recurring !== undefined ? { recurring: input.recurring } : {}),
+          ...(recurring !== undefined ? { recurring } : {}),
           ...(input.maxRuns !== undefined ? { maxRuns: input.maxRuns } : {}),
           ...(input.endAt !== undefined ? { endAt: input.endAt } : {}),
           ...(input.scheduleRule ? { scheduleRule: input.scheduleRule } : {}),
@@ -218,8 +373,9 @@ export function createDesktopLocalApiBackend(options: {
 
     async updateAutomation(input: DesktopLocalApiUpdateAutomationInput) {
       return withServices(async (services) => {
+        const target = await resolveLocalApiWorkspaceTarget(services, input);
         return services.zcodeAgentService.updateAutomation({
-          ...workspaceScope(input),
+          ...workspaceScope(target),
           automationId: input.automationId,
           ...(input.title !== undefined ? { title: input.title } : {}),
           ...(input.cronExpr !== undefined ? { cronExpr: input.cronExpr } : {}),
@@ -239,58 +395,67 @@ export function createDesktopLocalApiBackend(options: {
 
     async deleteAutomation(input) {
       return withServices(async (services) => {
+        const target = await resolveLocalApiWorkspaceTarget(services, input);
         const agentService = services.zcodeAgentService;
-        if (!(await findAutomation(agentService, input))) return false;
-        await agentService.deleteAutomation(automationIdScope(input));
+        if (!(await findAutomation(agentService, target, input))) return false;
+        await agentService.deleteAutomation(automationIdScope(target, input));
         return true;
       });
     },
 
     async setAutomationEnabled(input: DesktopLocalApiSetAutomationEnabledInput) {
       return withServices(async (services) => {
+        const target = await resolveLocalApiWorkspaceTarget(services, input);
         const agentService = services.zcodeAgentService;
-        if (!(await findAutomation(agentService, input))) return false;
+        if (!(await findAutomation(agentService, target, input))) return false;
         await agentService.setAutomationEnabled({
-          ...automationIdScope(input),
+          ...automationIdScope(target, input),
           enabled: input.enabled,
         });
         return true;
       });
     },
 
-    async restartAutomation(input) {
+    async restartAutomation(input: DesktopLocalApiAutomationIdInput) {
       return withServices(async (services) => {
+        const target = await resolveLocalApiWorkspaceTarget(services, input);
         const agentService = services.zcodeAgentService;
-        if (!(await findAutomation(agentService, input))) return false;
-        await agentService.restartAutomation(automationIdScope(input));
-        return true;
+        const existing = await findAutomation(agentService, target, input);
+        if (!existing) return "not_found";
+        // 只有 failed 状态可恢复；旧实现把 active/completed 静默当成功，会让调用方误以为已重排。
+        if (existing.lifecycleStatus !== "failed") return "not_failed";
+        await agentService.restartAutomation(automationIdScope(target, input));
+        return "restarted";
       });
     },
 
     async runAutomationNow(input) {
       return withServices(async (services) => {
+        const target = await resolveLocalApiWorkspaceTarget(services, input);
         const agentService = services.zcodeAgentService;
-        if (!(await findAutomation(agentService, input))) return null;
-        return agentService.runAutomationNow(automationIdScope(input));
+        if (!(await findAutomation(agentService, target, input))) return null;
+        return agentService.runAutomationNow(automationIdScope(target, input));
       });
     },
 
     async listAutomationRuns(input) {
       return withServices(async (services) => {
+        const target = await resolveLocalApiWorkspaceTarget(services, input);
         const agentService = services.zcodeAgentService;
-        if (!(await findAutomation(agentService, input))) return null;
-        return agentService.listAutomationRuns(automationIdScope(input));
+        if (!(await findAutomation(agentService, target, input))) return null;
+        return agentService.listAutomationRuns(automationIdScope(target, input));
       });
     },
 
     async deleteAutomationRun(input: DesktopLocalApiDeleteAutomationRunInput) {
       return withServices(async (services) => {
+        const target = await resolveLocalApiWorkspaceTarget(services, input);
         const agentService = services.zcodeAgentService;
-        if (!(await findAutomation(agentService, input))) return false;
-        const runs = await agentService.listAutomationRuns(automationIdScope(input));
+        if (!(await findAutomation(agentService, target, input))) return false;
+        const runs = await agentService.listAutomationRuns(automationIdScope(target, input));
         if (!runs.some((run) => run.runId === input.runId)) return false;
         await agentService.deleteAutomationRun({
-          ...workspaceScope(input),
+          ...workspaceScope(target),
           runId: input.runId,
         });
         return true;

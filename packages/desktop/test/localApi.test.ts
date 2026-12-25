@@ -23,6 +23,7 @@ afterEach(async () => {
 
 function createFakeBackend() {
   const listSessions = vi.fn<DesktopLocalApiBackend["listSessions"]>(async () => []);
+  const listProjects = vi.fn<DesktopLocalApiBackend["listProjects"]>(async () => []);
   const createSession = vi.fn<DesktopLocalApiBackend["createSession"]>(
     async () => ({ session: { taskId: "s1", title: "Session" } }) as never,
   );
@@ -51,9 +52,13 @@ function createFakeBackend() {
   const setAutomationEnabled = vi.fn<DesktopLocalApiBackend["setAutomationEnabled"]>(
     async () => true,
   );
-  const restartAutomation = vi.fn<DesktopLocalApiBackend["restartAutomation"]>(async () => true);
+  const restartAutomation = vi.fn<DesktopLocalApiBackend["restartAutomation"]>(
+    async () => "restarted" as const,
+  );
   const runAutomationNow = vi.fn<DesktopLocalApiBackend["runAutomationNow"]>(async () => ({
     status: "queued" as const,
+    runId: "a1:manual:run-1",
+    sessionId: "s1",
   }));
   const listAutomationRuns = vi.fn<DesktopLocalApiBackend["listAutomationRuns"]>(async () => []);
   const deleteAutomationRun = vi.fn<DesktopLocalApiBackend["deleteAutomationRun"]>(
@@ -62,6 +67,7 @@ function createFakeBackend() {
   return {
     backend: {
       listSessions,
+      listProjects,
       createSession,
       getSession,
       sendMessage,
@@ -82,6 +88,7 @@ function createFakeBackend() {
     } satisfies DesktopLocalApiBackend,
     mocks: {
       listSessions,
+      listProjects,
       createSession,
       getSession,
       sendMessage,
@@ -267,7 +274,7 @@ describe("desktop local API HTTP server", () => {
       { headers: authHeaders() },
     );
     expect(list.status).toBe(200);
-    expect(mocks.listSessions).toHaveBeenCalledWith({ workspacePath: "/workspace", limit: 5 });
+    expect(mocks.listSessions).toHaveBeenCalledWith({ workspacePath: "/workspace" });
 
     const create = await fetch(`${base}/v1/sessions`, {
       method: "POST",
@@ -428,6 +435,18 @@ describe("desktop local API HTTP server", () => {
       action: "accept",
       content: { answer: "yes" },
     });
+    const invalidContent = await fetch(`${base}/v1/sessions/s1/elicitations`, {
+      method: "POST",
+      headers: { ...authHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({
+        workspacePath: "/workspace",
+        requestId: "ask-1",
+        action: "accept",
+        content: { answers: { q: "a" }, unexpected: true },
+      }),
+    });
+    expect(invalidContent.status).toBe(400);
+    expect(mocks.respondElicitation).toHaveBeenCalledTimes(1);
   });
 
   it("proxies automation management routes", async () => {
@@ -453,7 +472,6 @@ describe("desktop local API HTTP server", () => {
         relativeDelayMinutes: 5,
         model: "zai-standard-api/GLM-5.4$max",
         mode: "guarded",
-        recurring: false,
       }),
     });
     expect(created.status).toBe(201);
@@ -553,7 +571,22 @@ describe("desktop local API HTTP server", () => {
       body: JSON.stringify({ workspacePath: "/workspace" }),
     });
     expect(run.status).toBe(200);
-    expect(await run.json()).toEqual({ ok: true, automationId: "a1", status: "queued" });
+    expect(await run.json()).toEqual({
+      ok: true,
+      automationId: "a1",
+      status: "queued",
+      runId: "a1:manual:run-1",
+      sessionId: "s1",
+    });
+
+    mocks.restartAutomation.mockResolvedValueOnce("not_failed");
+    const notFailedRestart = await fetch(`${base}/v1/automations/a1/restart`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ workspacePath: "/workspace" }),
+    });
+    expect(notFailedRestart.status).toBe(409);
+    expect((await notFailedRestart.json()).error.code).toBe("automation_not_failed");
 
     const runs = await fetch(`${base}/v1/automations/a1/runs?workspacePath=/workspace`, {
       headers: authHeaders(),
@@ -584,6 +617,101 @@ describe("desktop local API HTTP server", () => {
       workspacePath: "/workspace",
       automationId: "a1",
     });
+  });
+
+  it("rejects unknown fields, invalid pagination, and maps service errors safely", async () => {
+    const { backend, mocks } = createFakeBackend();
+    const handle = await startServer(backend);
+    const base = handle.url;
+    const jsonHeaders = { ...authHeaders(), "content-type": "application/json" };
+
+    const unknownField = await fetch(`${base}/v1/sessions`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ workspacePath: "/workspace", unexpected: true }),
+    });
+    expect(unknownField.status).toBe(400);
+    expect((await unknownField.json()).error.code).toBe("invalid_request");
+
+    const invalidLimit = await fetch(`${base}/v1/sessions?workspacePath=/workspace&limit=9999`, {
+      headers: authHeaders(),
+    });
+    expect(invalidLimit.status).toBe(400);
+
+    const invalidCursor = await fetch(`${base}/v1/projects?cursor=not-a-cursor`, {
+      headers: authHeaders(),
+    });
+    expect(invalidCursor.status).toBe(400);
+
+    mocks.getSession.mockRejectedValueOnce(new Error("project.session-lineage-invalid"));
+    const missing = await fetch(
+      `${base}/v1/sessions/missing?workspacePath=${encodeURIComponent("/workspace")}`,
+      { headers: authHeaders() },
+    );
+    expect(missing.status).toBe(404);
+    expect((await missing.json()).error.code).toBe("session_not_found");
+
+    mocks.getSession.mockRejectedValueOnce(new Error("sensitive internal stack detail"));
+    const internal = await fetch(
+      `${base}/v1/sessions/s1?workspacePath=${encodeURIComponent("/workspace")}`,
+      { headers: authHeaders() },
+    );
+    expect(internal.status).toBe(500);
+    const internalBody = await internal.json();
+    expect(internalBody).toEqual({
+      error: { code: "internal_error", message: "Internal server error." },
+    });
+
+    mocks.listSessions.mockResolvedValue([
+      { taskId: "t1" },
+      { taskId: "t2" },
+      { taskId: "t3" },
+    ] as never);
+    const firstPage = await fetch(`${base}/v1/sessions?workspacePath=/workspace&limit=2`, {
+      headers: authHeaders(),
+    });
+    const firstBody = await firstPage.json();
+    expect(firstBody.sessions).toEqual([{ taskId: "t1" }, { taskId: "t2" }]);
+    expect(firstBody.nextCursor).toBeTruthy();
+    const secondPage = await fetch(
+      `${base}/v1/sessions?workspacePath=/workspace&limit=2&cursor=${encodeURIComponent(firstBody.nextCursor)}`,
+      { headers: authHeaders() },
+    );
+    const secondBody = await secondPage.json();
+    expect(secondBody).toEqual({ sessions: [{ taskId: "t3" }] });
+  });
+
+  it("accepts projectId selectors and long-polls running sessions", async () => {
+    const { backend, mocks } = createFakeBackend();
+    const handle = await startServer(backend);
+    const base = handle.url;
+
+    const list = await fetch(`${base}/v1/sessions?projectId=proj-1&limit=10`, {
+      headers: authHeaders(),
+    });
+    expect(list.status).toBe(200);
+    expect(mocks.listSessions).toHaveBeenCalledWith({ projectId: "proj-1" });
+
+    mocks.getSession
+      .mockResolvedValueOnce({
+        session: { meta: { taskId: "s1" } },
+        running: true,
+        state: "running",
+      } as never)
+      .mockResolvedValueOnce({
+        session: { meta: { taskId: "s1" } },
+        running: false,
+        state: "completed",
+      } as never);
+    const read = await fetch(`${base}/v1/sessions/s1?projectId=proj-1&waitMs=2000`, {
+      headers: authHeaders(),
+    });
+    expect(read.status).toBe(200);
+    expect(await read.json()).toMatchObject({
+      running: false,
+      state: "completed",
+    });
+    expect(mocks.getSession).toHaveBeenCalledTimes(2);
   });
 
   it("rejects invalid JSON and oversized bodies", async () => {
@@ -635,6 +763,7 @@ describe("desktop local API backend", () => {
               ],
             },
           ],
+          pendingElicitations: [{ requestId: "ask-1" }],
         },
       })),
       listActiveTaskIds: vi.fn(async () => ["task-1"]),
@@ -790,9 +919,11 @@ describe("desktop local API backend", () => {
               options: [{ optionId: "allow_once", response: { decision: "allow" } }],
             },
           ],
+          pendingElicitations: [{ requestId: "ask-1" }],
         },
       },
       running: true,
+      state: "waiting_for_user",
     });
     expect(taskService.getTaskSnapshot).toHaveBeenCalledWith({
       taskId: "task-1",
@@ -801,6 +932,11 @@ describe("desktop local API backend", () => {
       messageLimit: 20,
     });
 
+    taskService.getTaskSnapshot.mockResolvedValueOnce({
+      meta: { taskId: "task-1" },
+      messages: [],
+      runtime: { pendingPermissions: [], pendingElicitations: [] },
+    });
     taskService.listActiveTaskIds.mockResolvedValueOnce([]);
     expect(
       (
@@ -870,15 +1006,138 @@ describe("desktop local API backend", () => {
       action: "decline",
       clientMode: "web-remote-replayable",
     });
+
+    await expect(
+      backend.respondElicitation({
+        workspacePath: "/workspace",
+        sessionId: "task-1",
+        requestId: "ask-missing",
+        action: "accept",
+      }),
+    ).resolves.toBe(false);
+    expect(taskService.respondElicitation).toHaveBeenCalledTimes(1);
   });
 
-  it("lists sessions and applies the requested limit", async () => {
+  it("lists sessions through the workspace target", async () => {
     const { services, taskService } = createFakeServices();
     const backend = createBackend(services);
 
-    const sessions = await backend.listSessions({ workspacePath: "/workspace", limit: 1 });
-    expect(sessions).toEqual([{ taskId: "task-1" }]);
+    const sessions = await backend.listSessions({ workspacePath: "/workspace" });
+    expect(sessions).toEqual([{ taskId: "task-1" }, { taskId: "task-2" }]);
     expect(taskService.listTasks).toHaveBeenCalledWith({ workspacePath: "/workspace" });
+  });
+
+  it("resolves projects, enriches projectId, and makes idempotent creation retry-safe", async () => {
+    const { services, taskService } = createFakeServices();
+    const rootPath = join(tmpdir(), "zcode-local-api-project");
+    const alternatePath = process.platform === "win32" ? rootPath.replaceAll("\\", "/") : rootPath;
+    const lowercasePath = process.platform === "win32" ? rootPath.toLowerCase() : rootPath;
+    const projectService = {
+      readProjects: vi.fn(async () => [
+        {
+          id: "proj-1",
+          hostId: "local",
+          name: "Project",
+          nameOverridden: false,
+          roots: [{ rootPath, position: 0, isPrimary: true }],
+          position: 0,
+          pinned: false,
+          deleted: false,
+          createdAt: 0,
+          updatedAt: 0,
+          primaryRootStatus: "available",
+        },
+        {
+          id: "proj-deleted",
+          hostId: "local",
+          name: "Deleted",
+          nameOverridden: false,
+          roots: [{ rootPath: "/deleted", position: 0, isPrimary: true }],
+          position: 1,
+          pinned: false,
+          deleted: true,
+          createdAt: 0,
+          updatedAt: 0,
+        },
+      ]),
+      readTree: vi.fn(async () => ({
+        projects: [],
+        tasks: [{ taskId: "task-1", projectId: "proj-1", workspacePath: rootPath }],
+      })),
+    };
+    Object.assign(services, { projectService });
+    const backend = createBackend(services);
+
+    const projects = await backend.listProjects();
+    expect(projects).toHaveLength(1);
+    expect(projects[0]).toMatchObject({
+      projectId: "proj-1",
+      workspacePath: rootPath,
+      primaryRootStatus: "available",
+    });
+
+    const sessions = await backend.listSessions({ projectId: "proj-1" });
+    expect(sessions).toEqual([
+      { taskId: "task-1", projectId: "proj-1" },
+      { taskId: "task-2", projectId: "proj-1" },
+    ]);
+    expect(taskService.listTasks).toHaveBeenCalledWith({ workspacePath: rootPath });
+
+    const created = await backend.createSession({
+      workspacePath: lowercasePath,
+      content: "check status",
+      idempotencyKey: "job-1",
+    });
+    expect(created).toMatchObject({
+      session: { taskId: "task-1", projectId: "proj-1" },
+      prompt: { inputId: "job-1" },
+    });
+    expect(taskService.createTask).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workspacePath: rootPath,
+        projectId: "proj-1",
+        v4Create: true,
+        creationCommand: { clientId: "desktop-local-api", commandId: "job-1" },
+      }),
+    );
+    expect(taskService.sendPrompt).toHaveBeenLastCalledWith({
+      taskId: "task-1",
+      traceId: "job-1",
+      content: "check status",
+      clientMode: "web-remote-replayable",
+    });
+
+    await backend.createSession({ workspacePath: alternatePath, projectId: "proj-1" });
+    expect(taskService.createTask).toHaveBeenLastCalledWith(
+      expect.objectContaining({ workspacePath: rootPath, projectId: "proj-1" }),
+    );
+
+    await expect(
+      backend.createSession({ workspacePath: alternatePath, projectId: "proj-1" }),
+    ).resolves.toEqual({ session: { taskId: "task-1", title: "New", projectId: "proj-1" } });
+
+    await expect(
+      backend.createSession({
+        workspacePath: "/not-in-project",
+        projectId: "proj-1",
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "project_root_mismatch" });
+
+    await expect(
+      backend.createSession({
+        workspacePath: rootPath,
+        workspaceIdentity: "remote:ssh:host:22:user:/repo",
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "remote_workspace_unsupported" });
+
+    taskService.sendPrompt.mockRejectedValueOnce(new Error("prompt rejected"));
+    await expect(
+      backend.createSession({ workspacePath: rootPath, content: "fail prompt" }),
+    ).rejects.toMatchObject({
+      status: 500,
+      code: "session_prompt_failed",
+      details: { sessionId: "task-1", inputId: expect.any(String) },
+    });
   });
 
   it("creates, reads, updates, and manages automations through the agent service", async () => {
@@ -945,7 +1204,9 @@ describe("desktop local API backend", () => {
       scheduleRule: null,
     });
 
-    agentService.listAutomations.mockResolvedValue([{ automationId: "auto-1" }]);
+    agentService.listAutomations.mockResolvedValue([
+      { automationId: "auto-1", lifecycleStatus: "failed" },
+    ]);
     await expect(
       backend.setAutomationEnabled({
         workspacePath: "/workspace",
@@ -960,11 +1221,17 @@ describe("desktop local API backend", () => {
     });
     await expect(
       backend.restartAutomation({ workspacePath: "/workspace", automationId: "auto-1" }),
-    ).resolves.toBe(true);
+    ).resolves.toBe("restarted");
     expect(agentService.restartAutomation).toHaveBeenCalledWith({
       workspacePath: "/workspace",
       automationId: "auto-1",
     });
+    agentService.listAutomations.mockResolvedValueOnce([
+      { automationId: "auto-1", lifecycleStatus: "active" },
+    ]);
+    await expect(
+      backend.restartAutomation({ workspacePath: "/workspace", automationId: "auto-1" }),
+    ).resolves.toBe("not_failed");
     await expect(
       backend.runAutomationNow({ workspacePath: "/workspace", automationId: "auto-1" }),
     ).resolves.toEqual({ status: "queued" });

@@ -236,6 +236,8 @@ export interface ZCodeAgentInitializeResult {
 
 export interface ZCodeAgentRunAutomationNowResult {
   status: "queued" | "duplicate";
+  runId?: string;
+  sessionId?: string;
 }
 
 export interface ZCodeAgentWorkspaceRuntimeIdentity {
@@ -277,6 +279,8 @@ export interface ZCodeAgentCreateSessionParams extends ZCodeAgentWorkspaceTarget
   additionalDirectories?: string[];
   sessionId?: string;
   sessionTraceId?: TraceId;
+  /** Host 创建回执幂等键；重试复用同一 sessionId，不重复创建会话。 */
+  creationCommand?: { clientId: string; commandId: string };
   parentSessionId?: string;
   mode?: ZCodeSessionMode;
   model?: ModelSelection;

@@ -3,15 +3,19 @@
  */
 import type { DesktopLocalApiBackend } from "./contract.js";
 
-export async function exampleDesktopLocalApi(
-  backend: DesktopLocalApiBackend,
-  workspacePath: string,
-): Promise<void> {
-  const sessions = await backend.listSessions({ workspacePath, limit: 20 });
+export async function exampleDesktopLocalApi(backend: DesktopLocalApiBackend): Promise<void> {
+  const projects = await backend.listProjects();
+  const targetProject = projects[0];
+  if (!targetProject) return;
+  const sessions = await backend.listSessions({ projectId: targetProject.projectId });
   if (sessions[0]) {
-    await backend.getSession({ workspacePath, sessionId: sessions[0].taskId });
+    await backend.getSession({
+      projectId: targetProject.projectId,
+      sessionId: sessions[0].taskId,
+      messageLimit: 50,
+    });
     await backend.setModel({
-      workspacePath,
+      projectId: targetProject.projectId,
       sessionId: sessions[0].taskId,
       modelSelection: {
         providerId: "zai-standard-api",
@@ -21,18 +25,30 @@ export async function exampleDesktopLocalApi(
     });
     return;
   }
+  const workspacePath = targetProject.workspacePath;
+  if (!workspacePath) return;
   const created = await backend.createSession({
-    workspacePath,
+    projectId: targetProject.projectId,
     content: "Summarize the repository structure.",
+    idempotencyKey: `example-${Date.now()}`,
   });
-  await backend.getSession({ workspacePath, sessionId: created.session.taskId });
+  await backend.getSession({
+    projectId: targetProject.projectId,
+    sessionId: created.session.taskId,
+  });
   const automation = await backend.createAutomation({
-    workspacePath,
+    projectId: targetProject.projectId,
     title: "Repository check",
     prompt: "Check the repository status.",
     cronExpr: "*/5 * * * *",
     mode: "guarded",
   });
-  await backend.getAutomation({ workspacePath, automationId: automation.automationId });
-  await backend.runAutomationNow({ workspacePath, automationId: automation.automationId });
+  await backend.getAutomation({
+    projectId: targetProject.projectId,
+    automationId: automation.automationId,
+  });
+  await backend.runAutomationNow({
+    projectId: targetProject.projectId,
+    automationId: automation.automationId,
+  });
 }

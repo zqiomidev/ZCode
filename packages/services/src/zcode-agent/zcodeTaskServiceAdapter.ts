@@ -1785,9 +1785,16 @@ export function createZCodeTaskServiceAdapter(
           await options.zcodeAgentService.sendConversationCommandV4({
             ...target,
             projectId: params.projectId ?? null,
+            clientMode: "web-remote-replayable",
             envelope: createHostCommandEnvelope({
               type: "createSession",
               sessionId: null,
+              ...(params.creationCommand
+                ? {
+                    commandId: params.creationCommand.commandId,
+                    clientId: params.creationCommand.clientId,
+                  }
+                : {}),
               payload: {
                 workspaceId: target.workspaceIdentity?.trim() || target.workspacePath,
                 ...(params.additionalDirectories !== undefined
@@ -1821,6 +1828,7 @@ export function createZCodeTaskServiceAdapter(
           projectId: params.projectId ?? null,
           additionalDirectories: params.additionalDirectories,
           sessionTraceId: createSessionTraceId(),
+          ...(params.creationCommand ? { creationCommand: params.creationCommand } : {}),
           mode: toZCodeMode(params.mode),
           model: requestedSelection,
           thoughtLevel: requestedSelection?.options?.reasoningLevel,

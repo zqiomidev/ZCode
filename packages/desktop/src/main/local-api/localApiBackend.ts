@@ -1,15 +1,21 @@
 import { randomUUID } from "node:crypto";
 import type { IServiceAccessor } from "@zcode/services";
+import type { IZCodeAgentService } from "@zcode/services";
 import type {
+  DesktopLocalApiAutomationIdInput,
   DesktopLocalApiBackend,
   DesktopLocalApiCancelSessionInput,
+  DesktopLocalApiCreateAutomationInput,
   DesktopLocalApiCreateSessionInput,
+  DesktopLocalApiDeleteAutomationRunInput,
   DesktopLocalApiElicitationResponseInput,
   DesktopLocalApiGetSessionInput,
   DesktopLocalApiListSessionsInput,
   DesktopLocalApiPermissionResponseInput,
   DesktopLocalApiSendMessageInput,
+  DesktopLocalApiSetAutomationEnabledInput,
   DesktopLocalApiSetModelInput,
+  DesktopLocalApiUpdateAutomationInput,
 } from "./contract.js";
 
 export type WithDesktopLocalApiHostServices = <T>(
@@ -30,6 +36,21 @@ function taskScope(input: {
 }) {
   return {
     taskId: input.sessionId,
+    ...workspaceScope(input),
+  };
+}
+
+async function findAutomation(
+  agentService: IZCodeAgentService,
+  input: DesktopLocalApiAutomationIdInput,
+) {
+  const automations = await agentService.listAutomations(workspaceScope(input));
+  return automations.find((automation) => automation.automationId === input.automationId) ?? null;
+}
+
+function automationIdScope(input: DesktopLocalApiAutomationIdInput) {
+  return {
+    automationId: input.automationId,
     ...workspaceScope(input),
   };
 }
@@ -160,6 +181,119 @@ export function createDesktopLocalApiBackend(options: {
           ...(input.content ? { content: input.content } : {}),
           clientMode: "web-remote-replayable",
         });
+      });
+    },
+
+    async listAutomations(input) {
+      return withServices(async (services) => {
+        return services.zcodeAgentService.listAutomations(workspaceScope(input));
+      });
+    },
+
+    async getAutomation(input) {
+      return withServices(async (services) => {
+        return findAutomation(services.zcodeAgentService, input);
+      });
+    },
+
+    async createAutomation(input: DesktopLocalApiCreateAutomationInput) {
+      return withServices(async (services) => {
+        return services.zcodeAgentService.createAutomation({
+          ...workspaceScope(input),
+          title: input.title,
+          cronExpr: input.cronExpr,
+          prompt: input.prompt,
+          ...(input.relativeDelayMinutes !== undefined
+            ? { relativeDelayMinutes: input.relativeDelayMinutes }
+            : {}),
+          ...(input.modelSelection ? { modelSelection: input.modelSelection } : {}),
+          ...(input.mode ? { mode: input.mode } : {}),
+          ...(input.recurring !== undefined ? { recurring: input.recurring } : {}),
+          ...(input.maxRuns !== undefined ? { maxRuns: input.maxRuns } : {}),
+          ...(input.endAt !== undefined ? { endAt: input.endAt } : {}),
+          ...(input.scheduleRule ? { scheduleRule: input.scheduleRule } : {}),
+        });
+      });
+    },
+
+    async updateAutomation(input: DesktopLocalApiUpdateAutomationInput) {
+      return withServices(async (services) => {
+        return services.zcodeAgentService.updateAutomation({
+          ...workspaceScope(input),
+          automationId: input.automationId,
+          ...(input.title !== undefined ? { title: input.title } : {}),
+          ...(input.cronExpr !== undefined ? { cronExpr: input.cronExpr } : {}),
+          ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
+          ...(input.modelSelection !== undefined ? { modelSelection: input.modelSelection } : {}),
+          ...(input.mode !== undefined ? { mode: input.mode } : {}),
+          ...(input.recurring !== undefined ? { recurring: input.recurring } : {}),
+          ...(input.maxRuns !== undefined ? { maxRuns: input.maxRuns } : {}),
+          ...(input.endAt !== undefined ? { endAt: input.endAt } : {}),
+          ...(input.scheduleRule !== undefined ? { scheduleRule: input.scheduleRule } : {}),
+          ...(input.scheduleEditedByUser !== undefined
+            ? { scheduleEditedByUser: input.scheduleEditedByUser }
+            : {}),
+        });
+      });
+    },
+
+    async deleteAutomation(input) {
+      return withServices(async (services) => {
+        const agentService = services.zcodeAgentService;
+        if (!(await findAutomation(agentService, input))) return false;
+        await agentService.deleteAutomation(automationIdScope(input));
+        return true;
+      });
+    },
+
+    async setAutomationEnabled(input: DesktopLocalApiSetAutomationEnabledInput) {
+      return withServices(async (services) => {
+        const agentService = services.zcodeAgentService;
+        if (!(await findAutomation(agentService, input))) return false;
+        await agentService.setAutomationEnabled({
+          ...automationIdScope(input),
+          enabled: input.enabled,
+        });
+        return true;
+      });
+    },
+
+    async restartAutomation(input) {
+      return withServices(async (services) => {
+        const agentService = services.zcodeAgentService;
+        if (!(await findAutomation(agentService, input))) return false;
+        await agentService.restartAutomation(automationIdScope(input));
+        return true;
+      });
+    },
+
+    async runAutomationNow(input) {
+      return withServices(async (services) => {
+        const agentService = services.zcodeAgentService;
+        if (!(await findAutomation(agentService, input))) return null;
+        return agentService.runAutomationNow(automationIdScope(input));
+      });
+    },
+
+    async listAutomationRuns(input) {
+      return withServices(async (services) => {
+        const agentService = services.zcodeAgentService;
+        if (!(await findAutomation(agentService, input))) return null;
+        return agentService.listAutomationRuns(automationIdScope(input));
+      });
+    },
+
+    async deleteAutomationRun(input: DesktopLocalApiDeleteAutomationRunInput) {
+      return withServices(async (services) => {
+        const agentService = services.zcodeAgentService;
+        if (!(await findAutomation(agentService, input))) return false;
+        const runs = await agentService.listAutomationRuns(automationIdScope(input));
+        if (!runs.some((run) => run.runId === input.runId)) return false;
+        await agentService.deleteAutomationRun({
+          ...workspaceScope(input),
+          runId: input.runId,
+        });
+        return true;
       });
     },
   };

@@ -24,12 +24,10 @@ afterEach(async () => {
 function createFakeBackend() {
   const listSessions = vi.fn<DesktopLocalApiBackend["listSessions"]>(async () => []);
   const createSession = vi.fn<DesktopLocalApiBackend["createSession"]>(
-    async () =>
-      ({ session: { taskId: "s1", title: "Session" } }) as never,
+    async () => ({ session: { taskId: "s1", title: "Session" } }) as never,
   );
   const getSession = vi.fn<DesktopLocalApiBackend["getSession"]>(
-    async () =>
-      ({ session: { meta: { taskId: "s1" } }, running: false }) as never,
+    async () => ({ session: { meta: { taskId: "s1" } }, running: false }) as never,
   );
   const sendMessage = vi.fn<DesktopLocalApiBackend["sendMessage"]>(async () => ({
     sessionId: "s1",
@@ -39,6 +37,28 @@ function createFakeBackend() {
   const setModel = vi.fn<DesktopLocalApiBackend["setModel"]>(async () => []);
   const respondPermission = vi.fn<DesktopLocalApiBackend["respondPermission"]>(async () => true);
   const respondElicitation = vi.fn<DesktopLocalApiBackend["respondElicitation"]>(async () => true);
+  const listAutomations = vi.fn<DesktopLocalApiBackend["listAutomations"]>(async () => []);
+  const getAutomation = vi.fn<DesktopLocalApiBackend["getAutomation"]>(
+    async () => ({ automationId: "a1", title: "Job" }) as never,
+  );
+  const createAutomation = vi.fn<DesktopLocalApiBackend["createAutomation"]>(
+    async () => ({ automationId: "a1", title: "Job" }) as never,
+  );
+  const updateAutomation = vi.fn<DesktopLocalApiBackend["updateAutomation"]>(
+    async () => ({ automationId: "a1", title: "Updated" }) as never,
+  );
+  const deleteAutomation = vi.fn<DesktopLocalApiBackend["deleteAutomation"]>(async () => true);
+  const setAutomationEnabled = vi.fn<DesktopLocalApiBackend["setAutomationEnabled"]>(
+    async () => true,
+  );
+  const restartAutomation = vi.fn<DesktopLocalApiBackend["restartAutomation"]>(async () => true);
+  const runAutomationNow = vi.fn<DesktopLocalApiBackend["runAutomationNow"]>(async () => ({
+    status: "queued" as const,
+  }));
+  const listAutomationRuns = vi.fn<DesktopLocalApiBackend["listAutomationRuns"]>(async () => []);
+  const deleteAutomationRun = vi.fn<DesktopLocalApiBackend["deleteAutomationRun"]>(
+    async () => true,
+  );
   return {
     backend: {
       listSessions,
@@ -49,6 +69,16 @@ function createFakeBackend() {
       setModel,
       respondPermission,
       respondElicitation,
+      listAutomations,
+      getAutomation,
+      createAutomation,
+      updateAutomation,
+      deleteAutomation,
+      setAutomationEnabled,
+      restartAutomation,
+      runAutomationNow,
+      listAutomationRuns,
+      deleteAutomationRun,
     } satisfies DesktopLocalApiBackend,
     mocks: {
       listSessions,
@@ -59,6 +89,16 @@ function createFakeBackend() {
       setModel,
       respondPermission,
       respondElicitation,
+      listAutomations,
+      getAutomation,
+      createAutomation,
+      updateAutomation,
+      deleteAutomation,
+      setAutomationEnabled,
+      restartAutomation,
+      runAutomationNow,
+      listAutomationRuns,
+      deleteAutomationRun,
     },
   };
 }
@@ -390,6 +430,162 @@ describe("desktop local API HTTP server", () => {
     });
   });
 
+  it("proxies automation management routes", async () => {
+    const { backend, mocks } = createFakeBackend();
+    const handle = await startServer(backend);
+    const base = handle.url;
+    const jsonHeaders = { ...authHeaders(), "content-type": "application/json" };
+
+    const list = await fetch(`${base}/v1/automations?workspacePath=/workspace`, {
+      headers: authHeaders(),
+    });
+    expect(list.status).toBe(200);
+    expect(await list.json()).toEqual({ automations: [] });
+    expect(mocks.listAutomations).toHaveBeenCalledWith({ workspacePath: "/workspace" });
+
+    const created = await fetch(`${base}/v1/automations`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        workspacePath: "/workspace",
+        title: "Nightly check",
+        prompt: "Check repository status",
+        relativeDelayMinutes: 5,
+        model: "zai-standard-api/GLM-5.4$max",
+        mode: "guarded",
+        recurring: false,
+      }),
+    });
+    expect(created.status).toBe(201);
+    expect(mocks.createAutomation).toHaveBeenCalledWith({
+      workspacePath: "/workspace",
+      title: "Nightly check",
+      prompt: "Check repository status",
+      cronExpr: "0 0 * * *",
+      relativeDelayMinutes: 5,
+      modelSelection: {
+        providerId: "zai-standard-api",
+        modelId: "GLM-5.4",
+        options: { reasoningLevel: "max" },
+      },
+      mode: "guarded",
+      recurring: false,
+    });
+
+    const invalidCreate = await fetch(`${base}/v1/automations`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ workspacePath: "/workspace", title: "x", prompt: "y" }),
+    });
+    expect(invalidCreate.status).toBe(400);
+
+    const got = await fetch(`${base}/v1/automations/a1?workspacePath=/workspace`, {
+      headers: authHeaders(),
+    });
+    expect(got.status).toBe(200);
+    expect(mocks.getAutomation).toHaveBeenCalledWith({
+      workspacePath: "/workspace",
+      automationId: "a1",
+    });
+
+    mocks.getAutomation.mockResolvedValueOnce(null);
+    const missing = await fetch(`${base}/v1/automations/missing?workspacePath=/workspace`, {
+      headers: authHeaders(),
+    });
+    expect(missing.status).toBe(404);
+
+    const updated = await fetch(`${base}/v1/automations/a1`, {
+      method: "PATCH",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        workspacePath: "/workspace",
+        title: "Updated",
+        modelSelection: null,
+        mode: null,
+        maxRuns: null,
+        scheduleRule: null,
+      }),
+    });
+    expect(updated.status).toBe(200);
+    expect(mocks.updateAutomation).toHaveBeenCalledWith({
+      workspacePath: "/workspace",
+      automationId: "a1",
+      title: "Updated",
+      modelSelection: null,
+      mode: null,
+      maxRuns: null,
+      scheduleRule: null,
+    });
+
+    const emptyUpdate = await fetch(`${base}/v1/automations/a1`, {
+      method: "PATCH",
+      headers: jsonHeaders,
+      body: JSON.stringify({ workspacePath: "/workspace" }),
+    });
+    expect(emptyUpdate.status).toBe(400);
+
+    const enabled = await fetch(`${base}/v1/automations/a1/enabled`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ workspacePath: "/workspace", enabled: false }),
+    });
+    expect(enabled.status).toBe(200);
+    expect(mocks.setAutomationEnabled).toHaveBeenCalledWith({
+      workspacePath: "/workspace",
+      automationId: "a1",
+      enabled: false,
+    });
+
+    const restarted = await fetch(`${base}/v1/automations/a1/restart`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ workspacePath: "/workspace" }),
+    });
+    expect(restarted.status).toBe(200);
+    expect(mocks.restartAutomation).toHaveBeenCalledWith({
+      workspacePath: "/workspace",
+      automationId: "a1",
+    });
+
+    const run = await fetch(`${base}/v1/automations/a1/run`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ workspacePath: "/workspace" }),
+    });
+    expect(run.status).toBe(200);
+    expect(await run.json()).toEqual({ ok: true, automationId: "a1", status: "queued" });
+
+    const runs = await fetch(`${base}/v1/automations/a1/runs?workspacePath=/workspace`, {
+      headers: authHeaders(),
+    });
+    expect(runs.status).toBe(200);
+    expect(mocks.listAutomationRuns).toHaveBeenCalledWith({
+      workspacePath: "/workspace",
+      automationId: "a1",
+    });
+
+    const deletedRun = await fetch(
+      `${base}/v1/automations/a1/runs/auto-1%3Amanual%3A1?workspacePath=/workspace`,
+      { method: "DELETE", headers: authHeaders() },
+    );
+    expect(deletedRun.status).toBe(200);
+    expect(mocks.deleteAutomationRun).toHaveBeenCalledWith({
+      workspacePath: "/workspace",
+      automationId: "a1",
+      runId: "auto-1:manual:1",
+    });
+
+    const deleted = await fetch(`${base}/v1/automations/a1?workspacePath=/workspace`, {
+      method: "DELETE",
+      headers: authHeaders(),
+    });
+    expect(deleted.status).toBe(200);
+    expect(mocks.deleteAutomation).toHaveBeenCalledWith({
+      workspacePath: "/workspace",
+      automationId: "a1",
+    });
+  });
+
   it("rejects invalid JSON and oversized bodies", async () => {
     const { backend } = createFakeBackend();
     const handle = await startServer(backend);
@@ -455,10 +651,25 @@ describe("desktop local API backend", () => {
       respondPermission: vi.fn(async () => true),
       respondElicitation: vi.fn(async () => true),
     };
+    const agentService = {
+      listAutomations: vi.fn(async () => [] as Array<{ automationId: string }>),
+      createAutomation: vi.fn(async () => ({ automationId: "auto-1" })),
+      updateAutomation: vi.fn(async () => ({ automationId: "auto-1" })),
+      deleteAutomation: vi.fn(async () => {}),
+      setAutomationEnabled: vi.fn(async () => {}),
+      restartAutomation: vi.fn(async () => {}),
+      runAutomationNow: vi.fn(async () => ({ status: "queued" as const })),
+      listAutomationRuns: vi.fn(async () => [{ runId: "auto-1:manual:run-1" }]),
+      deleteAutomationRun: vi.fn(async () => {}),
+    };
     return {
       calls,
-      services: { zcodeTaskService: taskService } as unknown as IServiceAccessor,
+      services: {
+        zcodeTaskService: taskService,
+        zcodeAgentService: agentService,
+      } as unknown as IServiceAccessor,
       taskService,
+      agentService,
     };
   }
 
@@ -668,5 +879,137 @@ describe("desktop local API backend", () => {
     const sessions = await backend.listSessions({ workspacePath: "/workspace", limit: 1 });
     expect(sessions).toEqual([{ taskId: "task-1" }]);
     expect(taskService.listTasks).toHaveBeenCalledWith({ workspacePath: "/workspace" });
+  });
+
+  it("creates, reads, updates, and manages automations through the agent service", async () => {
+    const { services, agentService } = createFakeServices();
+    const backend = createBackend(services);
+
+    const created = await backend.createAutomation({
+      workspacePath: "/workspace",
+      workspaceIdentity: "local:/workspace",
+      title: "Nightly",
+      cronExpr: "0 9 * * *",
+      prompt: "Check status",
+      mode: "guarded",
+      recurring: true,
+      modelSelection: {
+        providerId: "zai-standard-api",
+        modelId: "GLM-5.4",
+        options: { reasoningLevel: "max" },
+      },
+    });
+    expect(created).toEqual({ automationId: "auto-1" });
+    expect(agentService.createAutomation).toHaveBeenCalledWith({
+      workspacePath: "/workspace",
+      workspaceIdentity: "local:/workspace",
+      title: "Nightly",
+      cronExpr: "0 9 * * *",
+      prompt: "Check status",
+      mode: "guarded",
+      recurring: true,
+      modelSelection: {
+        providerId: "zai-standard-api",
+        modelId: "GLM-5.4",
+        options: { reasoningLevel: "max" },
+      },
+    });
+
+    await backend.listAutomations({ workspacePath: "/workspace" });
+    expect(agentService.listAutomations).toHaveBeenCalledWith({ workspacePath: "/workspace" });
+
+    agentService.listAutomations.mockResolvedValueOnce([{ automationId: "auto-1" }]);
+    await expect(
+      backend.getAutomation({ workspacePath: "/workspace", automationId: "auto-1" }),
+    ).resolves.toEqual({ automationId: "auto-1" });
+    await expect(
+      backend.getAutomation({ workspacePath: "/workspace", automationId: "missing" }),
+    ).resolves.toBeNull();
+
+    await backend.updateAutomation({
+      workspacePath: "/workspace",
+      automationId: "auto-1",
+      title: "Updated",
+      modelSelection: null,
+      mode: null,
+      maxRuns: null,
+      scheduleRule: null,
+    });
+    expect(agentService.updateAutomation).toHaveBeenCalledWith({
+      workspacePath: "/workspace",
+      automationId: "auto-1",
+      title: "Updated",
+      modelSelection: null,
+      mode: null,
+      maxRuns: null,
+      scheduleRule: null,
+    });
+
+    agentService.listAutomations.mockResolvedValue([{ automationId: "auto-1" }]);
+    await expect(
+      backend.setAutomationEnabled({
+        workspacePath: "/workspace",
+        automationId: "auto-1",
+        enabled: false,
+      }),
+    ).resolves.toBe(true);
+    expect(agentService.setAutomationEnabled).toHaveBeenCalledWith({
+      workspacePath: "/workspace",
+      automationId: "auto-1",
+      enabled: false,
+    });
+    await expect(
+      backend.restartAutomation({ workspacePath: "/workspace", automationId: "auto-1" }),
+    ).resolves.toBe(true);
+    expect(agentService.restartAutomation).toHaveBeenCalledWith({
+      workspacePath: "/workspace",
+      automationId: "auto-1",
+    });
+    await expect(
+      backend.runAutomationNow({ workspacePath: "/workspace", automationId: "auto-1" }),
+    ).resolves.toEqual({ status: "queued" });
+    expect(agentService.runAutomationNow).toHaveBeenCalledWith({
+      workspacePath: "/workspace",
+      automationId: "auto-1",
+    });
+    await expect(
+      backend.listAutomationRuns({ workspacePath: "/workspace", automationId: "auto-1" }),
+    ).resolves.toEqual([{ runId: "auto-1:manual:run-1" }]);
+    await expect(
+      backend.deleteAutomationRun({
+        workspacePath: "/workspace",
+        automationId: "auto-1",
+        runId: "auto-1:manual:run-1",
+      }),
+    ).resolves.toBe(true);
+    expect(agentService.deleteAutomationRun).toHaveBeenCalledWith({
+      workspacePath: "/workspace",
+      runId: "auto-1:manual:run-1",
+    });
+    await expect(
+      backend.deleteAutomation({ workspacePath: "/workspace", automationId: "auto-1" }),
+    ).resolves.toBe(true);
+    expect(agentService.deleteAutomation).toHaveBeenCalledWith({
+      workspacePath: "/workspace",
+      automationId: "auto-1",
+    });
+
+    agentService.listAutomations.mockResolvedValue([]);
+    await expect(
+      backend.deleteAutomation({ workspacePath: "/workspace", automationId: "missing" }),
+    ).resolves.toBe(false);
+    await expect(
+      backend.runAutomationNow({ workspacePath: "/workspace", automationId: "missing" }),
+    ).resolves.toBeNull();
+    await expect(
+      backend.listAutomationRuns({ workspacePath: "/workspace", automationId: "missing" }),
+    ).resolves.toBeNull();
+    await expect(
+      backend.deleteAutomationRun({
+        workspacePath: "/workspace",
+        automationId: "missing",
+        runId: "missing",
+      }),
+    ).resolves.toBe(false);
   });
 });

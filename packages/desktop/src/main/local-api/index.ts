@@ -16,10 +16,14 @@ import {
 import { startLocalApiServer } from "./localApiServer.js";
 
 export type {
+  DesktopLocalApiAutomationBackend,
+  DesktopLocalApiAutomationIdInput,
   DesktopLocalApiBackend,
   DesktopLocalApiCancelSessionInput,
   DesktopLocalApiConfig,
+  DesktopLocalApiCreateAutomationInput,
   DesktopLocalApiCreateSessionInput,
+  DesktopLocalApiDeleteAutomationRunInput,
   DesktopLocalApiElicitationResponseInput,
   DesktopLocalApiGetSessionInput,
   DesktopLocalApiListSessionsInput,
@@ -27,18 +31,19 @@ export type {
   DesktopLocalApiPermissionResponseInput,
   DesktopLocalApiRuntimeInfo,
   DesktopLocalApiSendMessageInput,
+  DesktopLocalApiSessionBackend,
+  DesktopLocalApiSetAutomationEnabledInput,
   DesktopLocalApiSetModelInput,
   DesktopLocalApiServerHandle,
+  DesktopLocalApiUpdateAutomationInput,
+  LocalApiWorkspaceTarget,
 } from "./contract.js";
 export {
   isAllowedLocalApiBindHost,
   isLoopbackOrPrivateAddress,
   normalizeLocalApiHost,
 } from "./localApiAddress.js";
-export {
-  createLocalApiToken,
-  loadOrCreateLocalApiConfig,
-} from "./localApiConfig.js";
+export { createLocalApiToken, loadOrCreateLocalApiConfig } from "./localApiConfig.js";
 export { createDesktopLocalApiBackend } from "./localApiBackend.js";
 export { startLocalApiServer } from "./localApiServer.js";
 

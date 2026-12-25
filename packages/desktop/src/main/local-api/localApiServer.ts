@@ -1,38 +1,31 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { modelSelectionSchema, parseModelPickerValue, type ModelSelection } from "@zcode/shared";
 import type {
   DesktopLocalApiBackend,
   DesktopLocalApiConfig,
+  DesktopLocalApiCreateAutomationInput,
   DesktopLocalApiLogger,
   DesktopLocalApiServerHandle,
 } from "./contract.js";
 import { isLoopbackOrPrivateAddress } from "./localApiAddress.js";
+import { LocalApiError } from "./localApiError.js";
+import {
+  optionalString,
+  parseBoolean,
+  parseModelSelection,
+  parseOptionalBoolean,
+  parseOptionalInteger,
+  parseOptionalModelSelection,
+  parsePositiveInt,
+  parseScheduleRule,
+  parseTaskMode,
+  parseUpdateAutomationBody,
+  parseWorkspaceTarget,
+  parseWorkspaceTargetFromBodyOrQuery,
+  requireString,
+} from "./localApiParsing.js";
 
 const MAX_BODY_BYTES = 1024 * 1024;
-const TASK_MODES = new Set([
-  "default",
-  "yolo",
-  "guarded",
-  "plan",
-  "edit",
-  "acceptEdits",
-  "auto",
-  "dontAsk",
-  "bypassPermissions",
-  "autoEdit",
-  "build",
-]);
-
-class LocalApiError extends Error {
-  constructor(
-    readonly status: number,
-    readonly code: string,
-    message: string,
-  ) {
-    super(message);
-  }
-}
 
 function sendJson(
   response: ServerResponse,
@@ -92,112 +85,15 @@ async function readJsonBody(request: IncomingMessage): Promise<Record<string, un
   return parsed as Record<string, unknown>;
 }
 
-function requireString(
-  value: unknown,
-  field: string,
-  options: { allowEmpty?: boolean } = {},
-): string {
-  if (typeof value !== "string") {
-    throw new LocalApiError(400, "invalid_request", `"${field}" must be a string.`);
-  }
-  const trimmed = value.trim();
-  if (!options.allowEmpty && !trimmed) {
-    throw new LocalApiError(400, "invalid_request", `"${field}" is required.`);
-  }
-  return trimmed;
-}
-
-function optionalString(value: unknown, field: string): string | undefined {
-  if (value === undefined || value === null) return undefined;
-  if (typeof value !== "string") {
-    throw new LocalApiError(400, "invalid_request", `"${field}" must be a string.`);
-  }
-  return value.trim() || undefined;
-}
-
-function parsePositiveInt(value: unknown, field: string, max?: number): number | undefined {
-  if (value === undefined || value === null || value === "") return undefined;
-  const parsed = typeof value === "number" ? value : Number(value);
-  if (!Number.isInteger(parsed) || parsed <= 0) {
-    throw new LocalApiError(400, "invalid_request", `"${field}" must be a positive integer.`);
-  }
-  return max !== undefined ? Math.min(parsed, max) : parsed;
-}
-
-function parseWorkspaceTarget(source: Record<string, unknown>) {
-  const workspacePath = requireString(source.workspacePath, "workspacePath");
-  const workspaceIdentity = optionalString(source.workspaceIdentity, "workspaceIdentity");
-  return {
-    workspacePath,
-    ...(workspaceIdentity ? { workspaceIdentity } : {}),
-  };
-}
-
-function parseTaskMode(value: unknown) {
-  if (value === undefined || value === null || value === "") return undefined;
-  if (typeof value !== "string" || !TASK_MODES.has(value)) {
-    throw new LocalApiError(400, "invalid_request", `"mode" is not a supported task mode.`);
-  }
-  return value as Parameters<DesktopLocalApiBackend["createSession"]>[0]["mode"];
-}
-
-function parseModelSelection(
-  body: Record<string, unknown>,
-  thoughtLevel: string | undefined,
-): ModelSelection {
-  const hasStructured =
-    body.modelSelection !== undefined && body.modelSelection !== null;
-  const hasModelString = body.model !== undefined && body.model !== null;
-  if (hasStructured && (hasModelString || thoughtLevel !== undefined)) {
-    throw new LocalApiError(
-      400,
-      "invalid_request",
-      'Use either "modelSelection" or "model"/"thoughtLevel", not both.',
-    );
-  }
-
-  let selection: ModelSelection;
-  if (hasStructured) {
-    const parsed = modelSelectionSchema.safeParse(body.modelSelection);
-    if (!parsed.success) {
-      throw new LocalApiError(
-        400,
-        "invalid_request",
-        `"modelSelection" is invalid: ${parsed.error.issues.map((issue) => issue.message).join("; ")}`,
-      );
-    }
-    selection = parsed.data;
-  } else {
-    const model = requireString(body.model, "model");
-    try {
-      selection = parseModelPickerValue(model);
-    } catch (error) {
-      throw new LocalApiError(
-        400,
-        "invalid_request",
-        error instanceof Error ? error.message : "Invalid model.",
-      );
-    }
-  }
-
-  if (thoughtLevel !== undefined) {
-    selection = {
-      ...selection,
-      options: { ...(selection.options ?? {}), reasoningLevel: thoughtLevel },
-    };
-  }
-  return selection;
-}
-
-function decodeSessionId(segment: string): string {
+function decodePathSegment(segment: string, field: string): string {
   let decoded: string;
   try {
     decoded = decodeURIComponent(segment);
   } catch {
-    throw new LocalApiError(400, "invalid_request", "Invalid session id encoding.");
+    throw new LocalApiError(400, "invalid_request", `Invalid ${field} encoding.`);
   }
   if (!decoded.trim()) {
-    throw new LocalApiError(400, "invalid_request", '"sessionId" is required.');
+    throw new LocalApiError(400, "invalid_request", `"${field}" is required.`);
   }
   return decoded;
 }
@@ -205,6 +101,12 @@ function decodeSessionId(segment: string): string {
 function mapError(error: unknown): LocalApiError {
   if (error instanceof LocalApiError) return error;
   const message = error instanceof Error ? error.message : String(error);
+  if (error instanceof Error && /^Invalid(?:Cron|Automation)/.test(error.name)) {
+    return new LocalApiError(400, "invalid_request", message);
+  }
+  if (message.includes("AUTOMATION_CREATE_LIMIT_REACHED")) {
+    return new LocalApiError(409, "automation_limit_reached", message);
+  }
   if (/not active|not ready|unavailable|尚未初始化|未就绪/i.test(message)) {
     return new LocalApiError(503, "service_unavailable", message);
   }
@@ -285,9 +187,220 @@ async function handleRequest(
     throw new LocalApiError(405, "method_not_allowed", "Use GET or POST /v1/sessions.");
   }
 
+  if (pathname === "/v1/automations") {
+    if (method === "GET") {
+      const query = Object.fromEntries(url.searchParams.entries());
+      const target = parseWorkspaceTarget(query);
+      const automations = await options.backend.listAutomations(target);
+      sendJson(response, 200, { automations });
+      return;
+    }
+    if (method === "POST") {
+      const body = await readJsonBody(request);
+      const target = parseWorkspaceTarget(body);
+      const title = requireString(body.title, "title");
+      const prompt = requireString(body.prompt, "prompt");
+      const cronExpr = optionalString(body.cronExpr, "cronExpr");
+      const relativeDelayMinutes = parseOptionalInteger(
+        body.relativeDelayMinutes,
+        "relativeDelayMinutes",
+        { min: 1, max: 525_600 },
+      );
+      const scheduleRule =
+        body.scheduleRule === undefined || body.scheduleRule === null
+          ? undefined
+          : parseScheduleRule(body.scheduleRule);
+      if (!cronExpr && relativeDelayMinutes === undefined && !scheduleRule) {
+        throw new LocalApiError(
+          400,
+          "invalid_request",
+          '"cronExpr", "relativeDelayMinutes", or "scheduleRule" is required.',
+        );
+      }
+      const modelSelection = parseOptionalModelSelection(body);
+      const mode = parseTaskMode(body.mode);
+      const recurring = parseOptionalBoolean(body.recurring, "recurring");
+      const maxRuns = parseOptionalInteger(body.maxRuns, "maxRuns", { min: 1 });
+      const endAt = parseOptionalInteger(body.endAt, "endAt", { min: 0 });
+      const input: DesktopLocalApiCreateAutomationInput = {
+        ...target,
+        title,
+        prompt,
+        // 相对延迟与 scheduleRule 由服务层生成权威调度规则；缺少 cronExpr 时只提供兼容占位。
+        cronExpr: cronExpr ?? "0 0 * * *",
+        ...(relativeDelayMinutes !== undefined ? { relativeDelayMinutes } : {}),
+        ...(scheduleRule ? { scheduleRule } : {}),
+        ...(modelSelection ? { modelSelection } : {}),
+        ...(mode ? { mode } : {}),
+        ...(recurring !== undefined ? { recurring } : {}),
+        ...(maxRuns !== undefined ? { maxRuns } : {}),
+        ...(endAt !== undefined ? { endAt } : {}),
+      };
+      const automation = await options.backend.createAutomation(input);
+      sendJson(response, 201, { automation });
+      return;
+    }
+    throw new LocalApiError(405, "method_not_allowed", "Use GET or POST /v1/automations.");
+  }
+
   const segments = pathname.split("/").filter(Boolean);
+  if (segments[0] === "v1" && segments[1] === "automations" && segments[2]) {
+    const automationId = decodePathSegment(segments[2], "automationId");
+    if (segments.length === 3) {
+      if (method === "GET") {
+        const query = Object.fromEntries(url.searchParams.entries());
+        const target = parseWorkspaceTarget(query);
+        const automation = await options.backend.getAutomation({ ...target, automationId });
+        if (!automation) {
+          throw new LocalApiError(
+            404,
+            "automation_not_found",
+            `Automation not found: ${automationId}`,
+          );
+        }
+        sendJson(response, 200, { automation });
+        return;
+      }
+      if (method === "PATCH") {
+        const body = await readJsonBody(request);
+        const input = parseUpdateAutomationBody(body, automationId);
+        const automation = await options.backend.updateAutomation(input);
+        if (!automation) {
+          throw new LocalApiError(
+            404,
+            "automation_not_found",
+            `Automation not found: ${automationId}`,
+          );
+        }
+        sendJson(response, 200, { automation });
+        return;
+      }
+      if (method === "DELETE") {
+        const query = Object.fromEntries(url.searchParams.entries());
+        const source = query.workspacePath ? query : await readJsonBody(request);
+        const target = parseWorkspaceTarget(source);
+        const deleted = await options.backend.deleteAutomation({ ...target, automationId });
+        if (!deleted) {
+          throw new LocalApiError(
+            404,
+            "automation_not_found",
+            `Automation not found: ${automationId}`,
+          );
+        }
+        sendJson(response, 200, { ok: true, automationId });
+        return;
+      }
+      throw new LocalApiError(
+        405,
+        "method_not_allowed",
+        "Use GET, PATCH, or DELETE /v1/automations/:automationId.",
+      );
+    }
+    if (segments.length === 4) {
+      const action = segments[3];
+      if (action === "enabled" || action === "restart" || action === "run") {
+        if (method !== "POST") {
+          throw new LocalApiError(
+            405,
+            "method_not_allowed",
+            `Use POST /v1/automations/:automationId/${action}.`,
+          );
+        }
+        const body = await readJsonBody(request);
+        const target = parseWorkspaceTargetFromBodyOrQuery(body, url);
+        if (action === "enabled") {
+          const enabled = parseBoolean(body.enabled, "enabled");
+          const ok = await options.backend.setAutomationEnabled({
+            ...target,
+            automationId,
+            enabled,
+          });
+          if (!ok) {
+            throw new LocalApiError(
+              404,
+              "automation_not_found",
+              `Automation not found: ${automationId}`,
+            );
+          }
+          sendJson(response, 200, { ok: true, automationId, enabled });
+          return;
+        }
+        if (action === "restart") {
+          const ok = await options.backend.restartAutomation({ ...target, automationId });
+          if (!ok) {
+            throw new LocalApiError(
+              404,
+              "automation_not_found",
+              `Automation not found: ${automationId}`,
+            );
+          }
+          sendJson(response, 200, { ok: true, automationId });
+          return;
+        }
+        const result = await options.backend.runAutomationNow({ ...target, automationId });
+        if (!result) {
+          throw new LocalApiError(
+            404,
+            "automation_not_found",
+            `Automation not found: ${automationId}`,
+          );
+        }
+        sendJson(response, 200, { ok: true, automationId, status: result.status });
+        return;
+      }
+      if (action === "runs") {
+        if (method !== "GET") {
+          throw new LocalApiError(
+            405,
+            "method_not_allowed",
+            "Use GET /v1/automations/:automationId/runs.",
+          );
+        }
+        const query = Object.fromEntries(url.searchParams.entries());
+        const target = parseWorkspaceTarget(query);
+        const runs = await options.backend.listAutomationRuns({ ...target, automationId });
+        if (runs === null) {
+          throw new LocalApiError(
+            404,
+            "automation_not_found",
+            `Automation not found: ${automationId}`,
+          );
+        }
+        sendJson(response, 200, { runs });
+        return;
+      }
+    }
+    if (segments.length === 5 && segments[3] === "runs") {
+      if (method !== "DELETE") {
+        throw new LocalApiError(
+          405,
+          "method_not_allowed",
+          "Use DELETE /v1/automations/:automationId/runs/:runId.",
+        );
+      }
+      const runId = decodePathSegment(segments[4] ?? "", "runId");
+      const query = Object.fromEntries(url.searchParams.entries());
+      const source = query.workspacePath ? query : await readJsonBody(request);
+      const target = parseWorkspaceTarget(source);
+      const deleted = await options.backend.deleteAutomationRun({
+        ...target,
+        automationId,
+        runId,
+      });
+      if (!deleted) {
+        throw new LocalApiError(
+          404,
+          "automation_run_not_found",
+          `Automation run not found: ${runId}`,
+        );
+      }
+      sendJson(response, 200, { ok: true, automationId, runId });
+      return;
+    }
+  }
+
   if (segments[0] === "v1" && segments[1] === "sessions" && segments[2]) {
-    const sessionId = decodeSessionId(segments[2]);
+    const sessionId = decodePathSegment(segments[2], "sessionId");
     if (segments.length === 3) {
       if (method !== "GET") {
         throw new LocalApiError(405, "method_not_allowed", "Use GET /v1/sessions/:sessionId.");
@@ -427,7 +540,11 @@ async function handleRequest(
         ...(content ? { content } : {}),
       });
       if (!ok) {
-        throw new LocalApiError(409, "elicitation_not_found", `Pending elicitation not found: ${requestId}`);
+        throw new LocalApiError(
+          409,
+          "elicitation_not_found",
+          `Pending elicitation not found: ${requestId}`,
+        );
       }
       sendJson(response, 200, { ok: true, sessionId });
       return;

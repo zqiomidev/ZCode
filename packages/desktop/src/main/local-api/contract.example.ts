@@ -26,4 +26,13 @@ export async function exampleDesktopLocalApi(
     content: "Summarize the repository structure.",
   });
   await backend.getSession({ workspacePath, sessionId: created.session.taskId });
+  const automation = await backend.createAutomation({
+    workspacePath,
+    title: "Repository check",
+    prompt: "Check the repository status.",
+    cronExpr: "*/5 * * * *",
+    mode: "guarded",
+  });
+  await backend.getAutomation({ workspacePath, automationId: automation.automationId });
+  await backend.runAutomationNow({ workspacePath, automationId: automation.automationId });
 }

@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -14,17 +14,52 @@ const binaryDigests = {
 };
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
+const VISUAL_STUDIO_CMAKE_GENERATORS = [
+  { major: 18, generator: "Visual Studio 18 2026" },
+  { major: 17, generator: "Visual Studio 17 2022" },
+  { major: 16, generator: "Visual Studio 16 2019" },
+];
+
+export function cmakeGeneratorForVisualStudioVersion(version) {
+  const major = Number.parseInt(
+    String(version ?? "")
+      .trim()
+      .split(".")[0] ?? "",
+    10,
+  );
+  if (!Number.isInteger(major)) return undefined;
+  return VISUAL_STUDIO_CMAKE_GENERATORS.find((item) => item.major === major)?.generator;
+}
+
+function resolveWindowsVisualStudioGenerator() {
+  const override = process.env.ZCODE_WINDOWS_CMAKE_GENERATOR?.trim();
+  if (override) return override;
+  const programFilesX86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+  const vswhere = join(programFilesX86, "Microsoft Visual Studio", "Installer", "vswhere.exe");
+  try {
+    const output = execFileSync(
+      vswhere,
+      ["-latest", "-products", "*", "-property", "installationVersion"],
+      { encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"] },
+    );
+    return cmakeGeneratorForVisualStudioVersion(output.split(/\r?\n/)[0]);
+  } catch {
+    return undefined;
+  }
+}
+
 export function resolveRuntimeHostBuild(
   arch,
   hostPlatform = process.platform,
   compiler = process.env.ZCODE_WINDOWS_CXX,
+  generator = "Visual Studio 17 2022",
 ) {
   if (arch !== "x64" && arch !== "arm64")
     throw new Error(`Unsupported runtime host architecture: ${arch}`);
   return {
     configureArgs:
       hostPlatform === "win32"
-        ? ["-G", "Visual Studio 17 2022", "-A", arch === "arm64" ? "ARM64" : "x64"]
+        ? [...(generator ? ["-G", generator] : []), "-A", arch === "arm64" ? "ARM64" : "x64"]
         : [
             "-DCMAKE_SYSTEM_NAME=Windows",
             `-DCMAKE_CXX_COMPILER=${compiler || (arch === "arm64" ? "aarch64-w64-mingw32-clang++" : "x86_64-w64-mingw32-g++")}`,
@@ -97,7 +132,14 @@ export async function isRuntimeHostReady(outputDir, arch, { withUpdateSignature 
 }
 
 export async function buildRuntimeHost({ arch, outputDir, withUpdateSignature = false }) {
-  const plan = resolveRuntimeHostBuild(arch);
+  const generator =
+    process.platform === "win32" ? resolveWindowsVisualStudioGenerator() : undefined;
+  const plan = resolveRuntimeHostBuild(
+    arch,
+    process.platform,
+    process.env.ZCODE_WINDOWS_CXX,
+    generator ?? "",
+  );
   const binaries = runtimeHostBinaries(withUpdateSignature);
   const manifest = await buildSourceDigests(withUpdateSignature);
   const work = await mkdtemp(join(tmpdir(), "zcode-runtime-host-"));

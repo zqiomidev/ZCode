@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { resolveRuntimeHostBuild, verifyRuntimeHostPe } from "../build-windows-runtime-host.mjs";
+import {
+  cmakeGeneratorForVisualStudioVersion,
+  resolveRuntimeHostBuild,
+  verifyRuntimeHostPe,
+} from "../build-windows-runtime-host.mjs";
 
 test("Windows builds both supported architectures with the matching MSVC target", () => {
   assert.deepEqual(resolveRuntimeHostBuild("x64", "win32").configureArgs, [
@@ -16,6 +20,20 @@ test("Windows builds both supported architectures with the matching MSVC target"
     "ARM64",
   ]);
   assert.throws(() => resolveRuntimeHostBuild("ia32", "win32"), /architecture/);
+});
+
+test("Windows runtime host follows the installed Visual Studio generator", () => {
+  assert.equal(cmakeGeneratorForVisualStudioVersion("17.14.1234.5"), "Visual Studio 17 2022");
+  assert.equal(cmakeGeneratorForVisualStudioVersion("18.0.0"), "Visual Studio 18 2026");
+  assert.equal(cmakeGeneratorForVisualStudioVersion("unexpected"), undefined);
+  assert.deepEqual(
+    resolveRuntimeHostBuild("x64", "win32", undefined, "Visual Studio 18 2026").configureArgs,
+    ["-G", "Visual Studio 18 2026", "-A", "x64"],
+  );
+  assert.deepEqual(resolveRuntimeHostBuild("x64", "win32", undefined, "").configureArgs, [
+    "-A",
+    "x64",
+  ]);
 });
 test("cross builds explicitly select a Windows compiler", () => {
   assert.ok(

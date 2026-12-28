@@ -97,6 +97,7 @@ export function mapLocalApiError(error: unknown): LocalApiError {
   if (
     message.includes("project.session-lineage-invalid") ||
     message.includes("proto.sessionNotFound") ||
+    message.includes("project.remote-project-required") ||
     /session workspace does not match|topic task workspace mismatch/i.test(message)
   ) {
     return new LocalApiError(404, "session_not_found", "Session not found.");

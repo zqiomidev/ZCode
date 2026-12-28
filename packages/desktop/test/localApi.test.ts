@@ -660,6 +660,14 @@ describe("desktop local API HTTP server", () => {
     expect(missing.status).toBe(404);
     expect((await missing.json()).error.code).toBe("session_not_found");
 
+    mocks.getSession.mockRejectedValueOnce(new Error("project.remote-project-required"));
+    const missingRemote = await fetch(
+      `${base}/v1/sessions/missing-remote?workspacePath=${encodeURIComponent("/workspace")}`,
+      { headers: authHeaders() },
+    );
+    expect(missingRemote.status).toBe(404);
+    expect((await missingRemote.json()).error.code).toBe("session_not_found");
+
     mocks.getSession.mockRejectedValueOnce(
       Object.assign(new Error("Remote workspace is not connected."), {
         code: "REMOTE_WORKSPACE_UNAVAILABLE",

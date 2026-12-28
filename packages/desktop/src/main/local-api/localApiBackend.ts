@@ -195,27 +195,40 @@ export function createDesktopLocalApiBackend(options: {
       return withWorkspace(input, async (services, target) => {
         const taskService = services.zcodeTaskService;
         const idempotencyKey = input.idempotencyKey?.trim() || undefined;
-        const task = await taskService.createTask({
-          ...workspaceScope(target),
-          ...(target.projectId ? { projectId: target.projectId } : {}),
-          ...(idempotencyKey
-            ? {
-                // 幂等键作为 V4 全局创建命令与 Host 创建回执的键；重试复用同一 sessionId。
-                v4Create: true,
-                creationCommand: {
-                  clientId: LOCAL_API_CLIENT_ID,
-                  commandId: idempotencyKey,
-                },
-              }
-            : {
-                // 无界面 API 创建空会话后会立即发送首条输入，需让 V4 输入接纳先持久化 session 主记录，
-                // 否则 session_input 外键会先于 session 主记录写入而失败。
-                deferPersistenceUntilFirstPrompt: true,
-              }),
-          ...(input.mode ? { mode: input.mode } : {}),
-          ...(input.model ? { model: input.model } : {}),
-          ...(input.thoughtLevel ? { thoughtLevel: input.thoughtLevel } : {}),
-        });
+        let task: Awaited<ReturnType<typeof taskService.createTask>>;
+        try {
+          task = await taskService.createTask({
+            ...workspaceScope(target),
+            ...(target.projectId ? { projectId: target.projectId } : {}),
+            ...(idempotencyKey
+              ? {
+                  // 幂等键作为 V4 全局创建命令与 Host 创建回执的键；重试复用同一 sessionId。
+                  v4Create: true,
+                  creationCommand: {
+                    clientId: LOCAL_API_CLIENT_ID,
+                    commandId: idempotencyKey,
+                  },
+                }
+              : {
+                  // 无界面 API 创建空会话后会立即发送首条输入，需让 V4 输入接纳先持久化 session 主记录，
+                  // 否则 session_input 外键会先于 session 主记录写入而失败。
+                  deferPersistenceUntilFirstPrompt: true,
+                }),
+            ...(input.mode ? { mode: input.mode } : {}),
+            ...(input.model ? { model: input.model } : {}),
+            ...(input.thoughtLevel ? { thoughtLevel: input.thoughtLevel } : {}),
+          });
+        } catch (error) {
+          // 远程 Host 创建会话必须有项目归属；缺少项目时返回 400，而不是被通用 404 映射吞掉。
+          if (error instanceof Error && error.message.includes("project.remote-project-required")) {
+            throw new LocalApiError(
+              400,
+              "invalid_request",
+              "Remote workspace session creation requires a projectId.",
+            );
+          }
+          throw error;
+        }
         const session = withProjectId(task, target.projectId);
         const content = input.content?.trim();
         if (!content) {

@@ -100,6 +100,33 @@ describe("remote asset staging CLI", () => {
     );
   });
 
+  it("limits Linux staging to explicitly selected targets", async () => {
+    await runCli(["--linux", "--targets=linux-x64"]);
+    expect(spawn.mock.calls.map((call) => call[1])).toEqual([
+      ["--filter", "@zcode/server-cli", "build"],
+      [
+        "--filter",
+        "@zcode/server-cli",
+        "exec",
+        "tsx",
+        "src/packaging/stageCli.ts",
+        "--target",
+        "linux-x64",
+        "--skip-component-archives",
+      ],
+    ]);
+    expect(collect).toHaveBeenCalledWith(expect.objectContaining({ targets: ["linux-x64"] }));
+  });
+
+  it("rejects targets outside the selected scope before building", async () => {
+    await expect(runCli(["--linux", "--targets=darwin-arm64"])).rejects.toThrow(
+      /Invalid --targets entry: darwin-arm64/,
+    );
+    expect(begin).not.toHaveBeenCalled();
+    expect(spawn).not.toHaveBeenCalled();
+    expect(collect).not.toHaveBeenCalled();
+  });
+
   it("preserves all four targets and environment for the default entry", async () => {
     vi.stubEnv("ZCODE_ENV", undefined);
     await runCli([]);

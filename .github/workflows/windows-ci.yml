@@ -29,6 +29,7 @@ jobs:
         with:
           node-version: 24.14.0
           cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -58,6 +59,19 @@ jobs:
         with:
           node-version: 24.14.0
           cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Cache Electron and electron-builder downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/AppData/Local/electron/Cache
+            ~/AppData/Local/electron-builder/Cache
+            ~/.cache/electron
+            ~/.cache/electron-builder
+          key: ${{ runner.os }}-electron-${{ hashFiles('pnpm-lock.yaml', 'packages/desktop/package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-electron-
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -83,3 +97,42 @@ jobs:
           path: packages/desktop/mock-cdn
           if-no-files-found: error
           retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    if: github.ref_type == 'tag'
+    needs: [verify, build-windows]
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows installer artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: zcode-windows-x64
+          path: release/windows
+
+      - name: Download Linux x64 remote CDN assets artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: zcode-remote-assets-linux-x64
+          path: release/remote-assets
+
+      - name: Publish release with direct EXE and CDN assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $exe = Get-ChildItem -Path "release/windows" -Filter "*.exe" -File | Select-Object -First 1
+          if (-not $exe) { throw "Windows installer artifact not found" }
+          $files = @($exe.FullName)
+          $descriptor = Get-ChildItem -Path "release/remote-assets" -Recurse -Filter "source-server-release.json" -File | Select-Object -First 1
+          $archive = Get-ChildItem -Path "release/remote-assets" -Recurse -Filter "zcode-server-linux-*.tar.gz" -File | Select-Object -First 1
+          if ($descriptor) { $files += $descriptor.FullName }
+          if ($archive) { $files += $archive.FullName }
+          & gh release view $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            & gh release upload $env:GITHUB_REF_NAME @files --repo $env:GITHUB_REPOSITORY --clobber
+          } else {
+            & gh release create $env:GITHUB_REF_NAME @files --repo $env:GITHUB_REPOSITORY --verify-tag --title "ZCode $env:GITHUB_REF_NAME" --generate-notes
+          }

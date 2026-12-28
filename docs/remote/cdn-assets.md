@@ -9,6 +9,7 @@ CI 单独构建并发布 Linux x86-64 的 remote CDN 资源包，不再把该资
   - `source-server-release.json`（按 `--targets` 裁剪，只包含 `linux-x64`）
   - `zcode-server-linux-x64.tar.gz`
 - CI artifact：`zcode-remote-assets-linux-x64`，内容为 `packages/desktop/mock-cdn`（保留 `releases/<version>/` 布局），可直接上传到自建 CDN 或用于离线分发。
+- Tag（`v*`）触发的 CI 会在成功后创建 GitHub Release：Windows 安装包 `.exe` 作为 Release 附件直接提供（不再压成 zip），CDN 归档与 descriptor 也以原始文件附件上传；Actions artifact 仅用于工作流内部传递。
 
 ## 边界
 

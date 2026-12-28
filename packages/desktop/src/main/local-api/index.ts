@@ -4,6 +4,7 @@ import type {
   DesktopLocalApiServerHandle,
 } from "./contract.js";
 import { createDesktopLocalApiBackend } from "./localApiBackend.js";
+import type { DesktopLocalApiHostServicesContext } from "./localApiBackend.js";
 import {
   loadOrCreateLocalApiConfig,
   removeLocalApiRuntimeInfo,
@@ -31,6 +32,7 @@ export type {
   DesktopLocalApiPermissionResponseInput,
   DesktopLocalApiPrimaryRootStatus,
   DesktopLocalApiProjectBackend,
+  DesktopLocalApiProjectConnectionStatus,
   DesktopLocalApiProjectInfo,
   DesktopLocalApiProjectRoot,
   DesktopLocalApiRestartAutomationResult,
@@ -55,6 +57,7 @@ export {
 } from "./localApiAddress.js";
 export { createLocalApiToken, loadOrCreateLocalApiConfig } from "./localApiConfig.js";
 export { createDesktopLocalApiBackend } from "./localApiBackend.js";
+export type { DesktopLocalApiHostServicesContext } from "./localApiBackend.js";
 export { startLocalApiServer } from "./localApiServer.js";
 
 export interface StartDesktopLocalApiOptions {
@@ -62,7 +65,9 @@ export interface StartDesktopLocalApiOptions {
   env?: Record<string, string | undefined>;
   version: string;
   logger: DesktopLocalApiLogger;
-  acquireHostPort: () => Promise<DesktopLocalApiHostPortLease>;
+  acquireHostPort: (
+    context?: DesktopLocalApiHostServicesContext,
+  ) => Promise<DesktopLocalApiHostPortLease>;
 }
 
 export async function startDesktopLocalApi(

@@ -49,6 +49,14 @@ interface RemoteWorkspaceConnectContext {
   confirmSourceServerInstall?: boolean;
 }
 
+export interface AttachableRemoteWorkspaceSession {
+  windowId: number;
+  remoteSessionId: string;
+  workspacePath: string;
+  workspaceIdentity: string;
+  kind: RemoteTarget["kind"];
+}
+
 interface PendingConnect {
   requestId: string;
   webContentsId: number;
@@ -1493,6 +1501,42 @@ export function createRemoteWorkspaceSessionManager(options: {
     }
   }
 
+  function findAttachableWorkspaceSession(
+    workspaceIdentity: string,
+  ): AttachableRemoteWorkspaceSession | null {
+    const targetIdentity = workspaceIdentity.trim();
+    if (!targetIdentity) return null;
+    const focused = BrowserWindow.getFocusedWindow();
+    let fallback: AttachableRemoteWorkspaceSession | null = null;
+    for (const route of routesBySessionId.values()) {
+      const descriptor = route.descriptor;
+      if (
+        route.attachmentState !== "attachable" ||
+        !descriptor.workspacePath ||
+        !descriptor.workspaceIdentity ||
+        descriptor.workspaceIdentity !== targetIdentity
+      ) {
+        continue;
+      }
+      const win = BrowserWindow.getAllWindows().find(
+        (candidate) => !candidate.isDestroyed() && candidate.webContents.id === route.webContentsId,
+      );
+      if (!win) continue;
+      const candidate: AttachableRemoteWorkspaceSession = {
+        windowId: win.id,
+        remoteSessionId: descriptor.remoteSessionId,
+        workspacePath: descriptor.workspacePath,
+        workspaceIdentity: descriptor.workspaceIdentity,
+        kind: descriptor.target.kind,
+      };
+      if (focused && !focused.isDestroyed() && focused.webContents.id === route.webContentsId) {
+        return candidate;
+      }
+      fallback ??= candidate;
+    }
+    return fallback;
+  }
+
   function cancelPendingRemoteWorkspaceSessionsForWindow(
     webContentsId: number,
     _reason: string,
@@ -1644,6 +1688,7 @@ export function createRemoteWorkspaceSessionManager(options: {
     confirmRendererAttachmentReady,
     reattachRemoteWorkspaceSessionsForWindow,
     hasRemoteWorkspaceSessionForTarget,
+    findAttachableWorkspaceSession,
     getRemoteConnectionStats,
     disposeRemoteWorkspaceSession,
     disposeRemoteWorkspaceSessionsForWindow,

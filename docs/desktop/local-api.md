@@ -11,8 +11,12 @@
 - 不依赖 ZCode 账号登录、JWT、Relay V2 或设备注册。
 - 所有请求（包括 `127.0.0.1` 和 `/v1/health`）必须携带 `Authorization: Bearer <token>`。
   禁止 query/cookie token 和无鉴权本机白名单。鉴权先于路由和方法校验，因此未授权 `OPTIONS` 也返回 401。
-- 当前只接受本机 workspace；`workspaceIdentity` 指向远程 workspace（`remote:ssh/wsl/docker:...`）
-  或项目 `hostId` 非 `local` 时，明确返回 400 `remote_workspace_unsupported`。
+- 支持本机 workspace 与已登记远程 workspace（SSH/WSL/Docker/Server Source）会话管理：
+  远程调用优先复用当前窗口已连接的 remote logical session；尚未打开时，在来源在线且能解析到远程
+  项目的条件下，复用既有项目导航准备链路创建 mobile-only remote logical session（不新建 Host、
+  不新建远程连接、不打开桌面 tab），再建立 remote scope attachment。来源离线或无法准备时返回
+  503 `remote_workspace_unavailable`。
+- 定时任务仍只支持本机 workspace；远程目标返回 400 `remote_workspace_unsupported`。
 
 ## 配置
 
@@ -38,8 +42,13 @@
 ## 状态与生命周期
 
 - 配置与运行时文件由 Desktop main 的本地 API adapter 独占；Host 只提供既有服务。
-- 每次 API 调用临时向当前窗口 Host 建立本地 attachment，调用结束立即释放；
-  窗口/Host 尚未就绪或应用退出时返回 503 / 停止监听。
+- 每次 API 调用临时向当前窗口 Host 建立 attachment：
+  - 本机 workspace 使用 `local` scope，调用结束立即释放。
+  - 远程 workspace 先解析目标，再复用当前窗口已连接的 remote logical session；需要时经项目导航
+    准备 mobile-only remote logical session，随后建立 `remote` scope attachment，调用结束立即释放。
+    不创建新远程连接或 Agent runtime，会话状态仍由 Host/远端 runtime 唯一拥有。
+- 窗口/Host 尚未就绪或应用退出时返回 503 / 停止监听；远程来源离线、未找到可准备项目或准备失败返回
+  503 `remote_workspace_unavailable`。
 - 无界面创建会话使用 `deferPersistenceUntilFirstPrompt`：空会话在首次输入接纳时统一持久化
   session 主记录，避免 `session_input` 外键早于主记录写入。携带 `idempotencyKey` 创建会话时改走
   V4 `createSession` 幂等命令与 Host 创建回执，重试复用同一会话。
@@ -62,24 +71,25 @@
 
 稳定错误码与状态码：
 
-| HTTP | code                                                                                    | 场景                                                              |
-| ---- | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
-| 400  | `invalid_request` / `invalid_json` / `invalid_body`                                     | 参数校验失败、未知字段、非法 JSON/JSON 非对象                     |
-| 400  | `project_root_mismatch` / `project_workspace_missing`                                   | `workspacePath` 不属于指定项目，或项目没有可用 root               |
-| 400  | `remote_workspace_unsupported`                                                          | 远程 workspace identity 或非本机项目                              |
-| 400  | `invalid_model`                                                                         | 模型选择/思考档位无法被 runtime 接受                              |
-| 401  | `unauthorized`                                                                          | 缺失或错误 Bearer token                                           |
-| 403  | `forbidden`                                                                             | 非 loopback/私网来源                                              |
-| 404  | `session_not_found`                                                                     | 会话不存在、已删除或不属于目标 workspace                          |
-| 404  | `project_not_found` / `automation_not_found` / `automation_run_not_found` / `not_found` | 目标资源或路由不存在                                              |
-| 405  | `method_not_allowed`                                                                    | 路径存在但方法不支持；`OPTIONS` 始终拒绝 CORS 预检                |
-| 409  | `permission_not_found` / `elicitation_not_found`                                        | 待处理交互已结束或不存在                                          |
-| 409  | `command_conflict` / `session_exists`                                                   | 幂等键被用于不同请求，或同名会话已存在                            |
-| 409  | `automation_not_failed`                                                                 | 仅允许重启 `failed` 状态的定时任务                                |
-| 409  | `automation_limit_reached`                                                              | 本机定时任务数量达到上限                                          |
-| 413  | `payload_too_large`                                                                     | 请求体超过 1 MiB                                                  |
-| 500  | `internal_error` / `session_prompt_failed`                                              | 未预期内部错误；创建会话后首条消息失败时 `details` 带 `sessionId` |
-| 503  | `service_unavailable`                                                                   | Host/运行时尚未就绪或不可用                                       |
+| HTTP | code                                                                                    | 场景                                                                    |
+| ---- | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| 400  | `invalid_request` / `invalid_json` / `invalid_body`                                     | 参数校验失败、未知字段、非法 JSON/JSON 非对象                           |
+| 400  | `project_root_mismatch` / `project_workspace_missing`                                   | `workspacePath`/`workspaceIdentity` 不属于指定项目，或项目没有可用 root |
+| 400  | `remote_workspace_unsupported`                                                          | 远程 workspace 不支持的操作（当前为定时任务）                           |
+| 400  | `invalid_model`                                                                         | 模型选择/思考档位无法被 runtime 接受                                    |
+| 401  | `unauthorized`                                                                          | 缺失或错误 Bearer token                                                 |
+| 403  | `forbidden`                                                                             | 非 loopback/私网来源                                                    |
+| 404  | `session_not_found`                                                                     | 会话不存在、已删除或不属于目标 workspace                                |
+| 404  | `project_not_found` / `automation_not_found` / `automation_run_not_found` / `not_found` | 目标资源或路由不存在                                                    |
+| 405  | `method_not_allowed`                                                                    | 路径存在但方法不支持；`OPTIONS` 始终拒绝 CORS 预检                      |
+| 409  | `permission_not_found` / `elicitation_not_found`                                        | 待处理交互已结束或不存在                                                |
+| 409  | `command_conflict` / `session_exists`                                                   | 幂等键被用于不同请求，或同名会话已存在                                  |
+| 409  | `automation_not_failed`                                                                 | 仅允许重启 `failed` 状态的定时任务                                      |
+| 409  | `automation_limit_reached`                                                              | 本机定时任务数量达到上限                                                |
+| 413  | `payload_too_large`                                                                     | 请求体超过 1 MiB                                                        |
+| 500  | `internal_error` / `session_prompt_failed`                                              | 未预期内部错误；创建会话后首条消息失败时 `details` 带 `sessionId`       |
+| 503  | `service_unavailable`                                                                   | Host/运行时尚未就绪或不可用                                             |
+| 503  | `remote_workspace_unavailable`                                                          | 远程 workspace 当前未连接或来源离线                                     |
 
 - 5xx 响应正文不返回内部错误原文；详细原因只写入主进程日志。
 - 请求体与查询参数均严格校验，出现未声明字段返回 400 `invalid_request`。
@@ -88,17 +98,22 @@
 - 所有需要 workspace 的接口都接受以下目标选择器（至少提供一个）：
   - `workspacePath`（可选 `workspaceIdentity`）
   - `projectId`
-  - 同时提供时，`workspacePath` 必须属于该项目的 root；只提供 `projectId` 时使用项目主目录。
-- `workspacePath` 按 Host 路径规则规范化；Windows 下正斜杠/大小写变体在匹配现有项目 root 时
-  会归一为项目保存的规范路径。`workspaceIdentity` 仍按 `workspaceIdentity.trim() || workspacePath`
-  参与身份隔离。
+  - `workspaceIdentity`（远程 identity 可直接定位目标，路径从 identity 解析）
+  - 同时提供时，`workspacePath` 与 `workspaceIdentity`/项目归属必须一致；只提供 `projectId` 时使用项目主目录。
+  - 远程 identity 格式为 `remote:ssh:<host>:<port>:<username>:<posixPath>`、
+    `remote:wsl:<distro>[:<user>]:<posixPath>` 等，必须使用统一解析器解析，不手写拼接。
+- 本机 `workspacePath` 按 Host 路径规则规范化；Windows 下正斜杠/大小写变体在匹配现有项目 root 时
+  会归一为项目保存的规范路径。远程路径按 POSIX 规则规范化，区分大小写；同一路径命中多个远端 Host
+  时必须显式提供 `workspaceIdentity` 或 `projectId`，否则返回 400 `invalid_request`。
+- `workspaceIdentity` 仍按 `workspaceIdentity.trim() || workspacePath` 参与身份隔离；远程目标返回的
+  规范 `workspaceIdentity` 由已登记 `hostId` 与规范化远程 root 构造。
 
 ## REST 协议
 
 | 方法与路径                                                                                 | 说明                                                                   |
 | ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------- |
 | `GET /v1/health`                                                                           | 健康检查                                                               |
-| `GET /v1/projects?limit=...&cursor=...`                                                    | 列出本机未删除项目、主目录、root 状态与全部 roots                      |
+| `GET /v1/projects?limit=...&cursor=...`                                                    | 列出本机与已登记远程未删除项目、主目录、root 状态与全部 roots          |
 | `GET /v1/sessions?workspacePath=...\|projectId=...&limit=...&cursor=...`                   | 列出工作区任务/会话                                                    |
 | `POST /v1/sessions`                                                                        | 创建会话；可携带 `content` 发送首条消息、`idempotencyKey` 保证重试幂等 |
 | `GET /v1/sessions/:sessionId?workspacePath=...\|projectId=...&messageLimit=...&waitMs=...` | 读取快照、运行状态；可等待运行结束                                     |
@@ -124,11 +139,16 @@
 
 - `projectId`、`name`、`hostId`、`pinned`
 - `workspacePath`：项目主目录；无 root 的空项目为 `null`
+- `workspaceIdentity?`：远程项目主目录的规范 workspace identity（本机项目省略）
+- `connectionStatus?`：远程 Host 当前连接投影 `online | connecting | offline`（本机项目省略）
 - `primaryRootStatus?`：`available | missing | unavailable`（由 Host 只读探测）
-- `roots`：`{ rootPath, isPrimary, position }[]`
+- `roots`：`{ rootPath, isPrimary, position, workspaceIdentity? }[]`
 
-客户端可先用 `workspacePath` 或 `projectId` 列出会话、创建会话或创建定时任务；本接口只读，
-不创建或移动项目。
+项目集合与会话侧栏一致：本机项目直接来自 Host 项目服务；远程项目来自 Host 远程项目目录入口，
+在线时使用远端项目服务实时快照，离线时回退目录缓存（`connectionStatus` 标记离线）。
+客户端可先用 `projectId`、`workspaceIdentity` 或 `workspacePath` 列出/管理会话；远程 workspace
+会话操作要求远程来源在线，首次调用会按解析到的项目通过现有项目导航链路准备 mobile-only logical
+session 并建立 remote scope attachment。本接口只读，不接受远程凭据、不做独立重连或移动项目。
 
 ### 会话
 
@@ -144,7 +164,10 @@
 - `idempotencyKey?`：客户端生成的幂等键；相同键重试复用同一 `sessionId` 与首条输入。
   若相同键携带了冲突内容，返回 409 `command_conflict`。
 
-`workspacePath` 匹配本机现有未删除项目的任意 root 时，写入对应 `projectId`，任务归入该项目工作区。
+`workspacePath`/`workspaceIdentity` 匹配现有未删除项目的任意 root 时写入对应 `projectId`。
+本机会话走 local scope Host attachment；远程会话（SSH/WSL/Docker/Server）复用当前窗口已连接的
+remote logical session，未打开时在来源在线且解析到远程项目时经项目导航准备 mobile-only session，
+再走 remote scope attachment；不保存远程凭据，不新建 Host 或桌面 tab。
 返回 `201 { session, prompt?: { inputId } }`，其中 `session` 带 `projectId?`。创建成功但首条消息失败时，
 返回底层映射后的 4xx 或 500 `session_prompt_failed`，`error.details` 始终包含已生成的 `sessionId` 与
 `inputId`，客户端可继续向该会话发送或在相同 `idempotencyKey` 下重试。
@@ -203,7 +226,7 @@
 
 定时任务复用 Desktop 既有 `AutomationService`、`desktopCronScheduler` 与 Window Host 派发链路，
 本机 API 不新建调度器，也不持有第二份任务状态；写入后由现有 scheduler 轮询触发，桌面端退出后不会触发。
-远程 workspace 定时任务不支持。
+远程 workspace 定时任务不支持，远程目标明确返回 400 `remote_workspace_unsupported`。
 
 `POST /v1/automations` 请求字段：
 
@@ -299,12 +322,15 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 ## 已支持与限制
 
-已支持：项目列表与目录状态读取；会话列表/快照/运行状态与长轮询等待；创建会话（含幂等键）并发送首条消息、
-向已有会话发送文本消息、停止生成、模型与思考档位切换、权限选项审批、提问应答（含多题答案结构）；
-定时任务的创建/读取/修改/删除/启停/重启/立即运行与运行历史管理（可配置项目、模型、思考档位和权限模式）。
+已支持：本机与已登记远程项目列表/目录状态读取；本机与远程 workspace（SSH/WSL/Docker/Server）
+会话列表/快照/运行状态与长轮询等待；创建会话（含幂等键）并发送首条消息、向已有会话发送文本消息、
+停止生成、模型与思考档位切换、权限选项审批、提问应答（含多题答案结构）；
+本机定时任务的创建/读取/修改/删除/启停/重启/立即运行与运行历史管理（可配置项目、模型、思考档位和权限模式）。
 
 暂不提供：实时事件流（SSE/WebSocket，当前使用快照轮询与 `waitMs` 长轮询）、附件/图片消息、
-模型目录与账户登录管理、会话重命名/删除/归档/置顶/分叉/导航、远程 workspace（SSH/WSL）定向路由；
+模型目录与账户登录管理、会话重命名/删除/归档/置顶/分叉/导航、远程连接凭据管理/独立重连 UI 与远程项目写入；
+远程 workspace 会话管理依赖远程来源在线并复用项目导航准备路径，离线和准备失败返回
+503 `remote_workspace_unavailable`。
 `GET` 快照中的 `configOptions` 已列出当前可用模型与档位，可作为模型切换的输入来源。
 定时任务不提供 `targetTaskId` 既有会话绑定、`intervalUnit`/`interval` carrier、远程 workspace 调度与
 `additionalDirectories`；桌面端未运行时不会触发定时调度。
@@ -323,8 +349,10 @@ curl -H "Authorization: Bearer $TOKEN" \
   `127.0.0.1` 上均 401；带正确 header 才可访问；路由校验、严格字段校验、分页游标与错误码；
   后端 create/list/get/send/cancel 的 `web-remote-replayable` 语义和请求参数；定时任务路由参数校验、
   创建默认一次性相对延迟、`runId/sessionId` 返回与 `restart` 状态校验；后端 `zcodeAgentService` 调用。
-- 工作区与项目：`workspacePath` 规范化、项目 root 匹配（含 Windows 正斜杠/大小写）、`projectId`
-  选择器、`project_root_mismatch` / 远程 workspace 拒绝；会话列表与快照附带准确 `projectId`。
+- 工作区与项目：本机 `workspacePath` 规范化、项目 root 匹配（含 Windows 正斜杠/大小写）、`projectId`
+  选择器、`project_root_mismatch`；远程 identity 解析、远程项目目录/离线缓存投影、同路径多 Host 歧义拒绝；
+  会话接口在远程目标下复用 remote scope Host attachment，未连接/离线返回 503 `remote_workspace_unavailable`；
+  定时任务远程目标返回 400 `remote_workspace_unsupported`；会话列表与快照附带准确 `projectId`。
 - 错误映射：真实服务异常中 `project.session-lineage-invalid` / `proto.sessionNotFound` 映射 404，
   `proto.commandConflict` 映射 409，校验类模型错误映射 400，未知 5xx 只返回通用错误。
 - 幂等与恢复：`idempotencyKey` 创建重试复用同一 session；首条消息失败返回 `details.sessionId`；
@@ -332,3 +360,6 @@ curl -H "Authorization: Bearer $TOKEN" \
 - 本地起服务使用 fake backend 实测真实 HTTP 请求；不依赖 Electron 或模型服务。
 - 桌面开发版运行时验证：项目列表、会话列表/快照、创建/复用会话、模型切换、权限审批、问答、
   定时任务创建与 scheduler 自动触发、立即运行、启停、重启、修改、运行历史和删除；测试尽量复用已有会话。
+- 远程 workspace 验证：远程来源在线时通过 `projectId` 或 `workspaceIdentity` 复用或按需准备
+  mobile-only remote logical session，再建立 remote scope attachment 读取会话、发送/停止、模型切换与
+  权限/提问应答；来源离线或无法准备时稳定返回 503。

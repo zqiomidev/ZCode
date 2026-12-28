@@ -113,8 +113,12 @@ export function parseWorkspaceTarget(source: Record<string, unknown>): LocalApiW
   const workspacePath = optionalString(source.workspacePath, "workspacePath");
   const workspaceIdentity = optionalString(source.workspaceIdentity, "workspaceIdentity");
   const projectId = optionalString(source.projectId, "projectId");
-  if (!workspacePath && !projectId) {
-    throw new LocalApiError(400, "invalid_request", '"workspacePath" or "projectId" is required.');
+  if (!workspacePath && !workspaceIdentity && !projectId) {
+    throw new LocalApiError(
+      400,
+      "invalid_request",
+      '"workspacePath", "workspaceIdentity", or "projectId" is required.',
+    );
   }
   return {
     ...(workspacePath ? { workspacePath } : {}),

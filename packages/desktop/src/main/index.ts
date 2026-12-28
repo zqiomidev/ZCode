@@ -112,6 +112,7 @@ import {
   type TelemetryEventPayload,
   HostMessageTypes,
   InternalChannels,
+  isRemoteWorkspaceIdentity,
 } from "@zcode/shared";
 import { logger, webRemoteControlRelayLogger, flushLocalTtftLogs } from "./logger.js";
 import { markMainLaunchAppReady } from "./desktopLaunchMarks.js";
@@ -163,6 +164,7 @@ import {
 } from "#src/main/web-remote-relay/index.js";
 import {
   startDesktopLocalApi,
+  type DesktopLocalApiHostServicesContext,
   type DesktopLocalApiServerHandle,
 } from "./local-api/index.js";
 import { createWebRemoteControlFeatureGate } from "./webRemoteControlFeatureGate.js";
@@ -3190,16 +3192,78 @@ app.whenReady().then(async () => {
       env: process.env,
       version: ZCODE_VERSION || app.getVersion(),
       logger,
-      acquireHostPort: async () => {
+      acquireHostPort: async (context?: DesktopLocalApiHostServicesContext) => {
+        const workspaceIdentity = context?.workspaceIdentity;
+        if (workspaceIdentity && isRemoteWorkspaceIdentity(workspaceIdentity)) {
+          let remoteSession =
+            remoteSessionManager.findAttachableWorkspaceSession(workspaceIdentity);
+          if (
+            !remoteSession &&
+            context?.hostId &&
+            context.hostId !== "local" &&
+            context.projectId
+          ) {
+            const win =
+              getApplicationWindowsExcludingCuaIndicator()[0] ?? BrowserWindow.getFocusedWindow();
+            if (win && !win.isDestroyed()) {
+              try {
+                // 复用既有项目导航准备链路创建 mobile-only remote logical session；
+                // 不自动建新 Host，也不打开桌面 tab。
+                const prepared = await remoteSessionManager.prepareProjectWorkspace(
+                  win,
+                  { projectId: context.projectId, hostId: context.hostId },
+                  randomUUID(),
+                );
+                const descriptor = prepared.remote;
+                if (descriptor?.workspacePath && descriptor.workspaceIdentity) {
+                  remoteSession = {
+                    windowId: win.id,
+                    remoteSessionId: descriptor.remoteSessionId,
+                    workspacePath: descriptor.workspacePath,
+                    workspaceIdentity: descriptor.workspaceIdentity,
+                    kind: descriptor.target.kind,
+                  };
+                }
+              } catch (error) {
+                logger.warn(
+                  "[local-api] remote workspace prepare failed:",
+                  error instanceof Error ? error.message : String(error),
+                );
+              }
+              remoteSession ??=
+                remoteSessionManager.findAttachableWorkspaceSession(workspaceIdentity);
+            }
+          }
+          if (!remoteSession) {
+            throw Object.assign(new Error("Remote workspace is not connected."), {
+              code: "REMOTE_WORKSPACE_UNAVAILABLE",
+            });
+          }
+          const attached = await webRemoteControlSharedHostAttachments.attachWorkspaceHost(
+            remoteSession.windowId,
+            {
+              kind: "remote",
+              remoteSessionId: remoteSession.remoteSessionId,
+              workspacePath: remoteSession.workspacePath,
+              workspaceIdentity: remoteSession.workspaceIdentity,
+            },
+          );
+          return {
+            port: attached.port,
+            dispose: () => {
+              webRemoteControlSharedHostAttachments.releaseAttachment(attached.attachmentId);
+            },
+          };
+        }
         const win = getApplicationWindowsExcludingCuaIndicator()[0];
         if (!win || win.isDestroyed()) {
           throw new Error("desktop host unavailable: no active window");
         }
         try {
-          const attached = await webRemoteControlSharedHostAttachments.attachWorkspaceHost(
-            win.id,
-            { kind: "local", workspacePath: "" },
-          );
+          const attached = await webRemoteControlSharedHostAttachments.attachWorkspaceHost(win.id, {
+            kind: "local",
+            workspacePath: "",
+          });
           return {
             port: attached.port,
             dispose: () => {

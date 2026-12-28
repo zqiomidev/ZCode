@@ -21,6 +21,7 @@ export type {
 } from "./automationContract.js";
 export type {
   DesktopLocalApiProjectBackend,
+  DesktopLocalApiProjectConnectionStatus,
   DesktopLocalApiProjectInfo,
   DesktopLocalApiProjectRoot,
   DesktopLocalApiPrimaryRootStatus,

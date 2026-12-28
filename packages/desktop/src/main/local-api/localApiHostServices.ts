@@ -3,7 +3,10 @@ import type { MessagePortLike, MessagePortPayload } from "@zcode/rpc";
 import { ChannelClient, MessagePortProtocol } from "@zcode/rpc";
 import { RemoteServiceAccess } from "@zcode/client";
 import type { IServiceAccessor } from "@zcode/services";
-import type { WithDesktopLocalApiHostServices } from "./localApiBackend.js";
+import type {
+  DesktopLocalApiHostServicesContext,
+  WithDesktopLocalApiHostServices,
+} from "./localApiBackend.js";
 
 export interface DesktopLocalApiHostPortLease {
   port: MessagePortMain;
@@ -31,15 +34,16 @@ function wrapElectronPort(port: MessagePortMain): MessagePortLike {
 }
 
 /**
- * 每次调用临时建立本地 Host attachment，调用结束立即释放；会话状态始终由 Host 拥有。
+ * 每次调用临时建立窗口 Host attachment，调用结束立即释放；会话状态始终由 Host 拥有。
+ * 无 workspaceIdentity 时使用 local scope；远程 identity 由 Main 解析到当前窗口已连接的 remote logical session。
  */
 export function createDesktopLocalApiHostServices(options: {
-  acquirePort: () => Promise<DesktopLocalApiHostPortLease>;
+  acquirePort: (
+    context?: DesktopLocalApiHostServicesContext,
+  ) => Promise<DesktopLocalApiHostPortLease>;
 }): WithDesktopLocalApiHostServices {
-  return async function withServices<T>(
-    work: (services: IServiceAccessor) => Promise<T>,
-  ): Promise<T> {
-    const lease = await options.acquirePort();
+  return async function withServices(work, context) {
+    const lease = await options.acquirePort(context);
     const protocol = new MessagePortProtocol(wrapElectronPort(lease.port));
     const client = new ChannelClient(protocol);
     const services = new RemoteServiceAccess(client);

@@ -66,11 +66,23 @@ export function mapLocalApiError(error: unknown): LocalApiError {
   const message = error instanceof Error ? error.message : String(error ?? "Unknown error");
   const record = readRecord(error);
   const ack = readRecord(record?.ack);
+  const code = typeof record?.code === "string" ? record.code : "";
+  if (
+    code === "REMOTE_WORKSPACE_UNAVAILABLE" ||
+    code === "REMOTE_SESSION_MISSING" ||
+    code === "REMOTE_SESSION_OFFLINE" ||
+    /remote workspace is not connected/i.test(message)
+  ) {
+    return new LocalApiError(
+      503,
+      "remote_workspace_unavailable",
+      "Remote workspace is not connected.",
+    );
+  }
   const reasonCode =
     (typeof ack?.reasonCode === "string" && ack.reasonCode) ||
     (typeof record?.reasonCode === "string" && record.reasonCode) ||
-    (typeof record?.code === "string" && record.code) ||
-    "";
+    code;
 
   if (/^Invalid(?:Cron|Automation)/.test(name)) {
     return new LocalApiError(400, "invalid_request", message);

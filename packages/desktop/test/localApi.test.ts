@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildRemoteHostWorkspaceIdentity } from "@zcode/shared";
 import type { IServiceAccessor } from "@zcode/services";
 import type { DesktopLocalApiBackend } from "@desktop/main/local-api/index.js";
 import {
@@ -275,6 +276,14 @@ describe("desktop local API HTTP server", () => {
     );
     expect(list.status).toBe(200);
     expect(mocks.listSessions).toHaveBeenCalledWith({ workspacePath: "/workspace" });
+
+    const remoteIdentity = "remote:wsl:Ubuntu:/home/dev/app";
+    const remoteList = await fetch(
+      `${base}/v1/sessions?workspaceIdentity=${encodeURIComponent(remoteIdentity)}`,
+      { headers: authHeaders() },
+    );
+    expect(remoteList.status).toBe(200);
+    expect(mocks.listSessions).toHaveBeenLastCalledWith({ workspaceIdentity: remoteIdentity });
 
     const create = await fetch(`${base}/v1/sessions`, {
       method: "POST",
@@ -650,6 +659,18 @@ describe("desktop local API HTTP server", () => {
     );
     expect(missing.status).toBe(404);
     expect((await missing.json()).error.code).toBe("session_not_found");
+
+    mocks.getSession.mockRejectedValueOnce(
+      Object.assign(new Error("Remote workspace is not connected."), {
+        code: "REMOTE_WORKSPACE_UNAVAILABLE",
+      }),
+    );
+    const remoteUnavailable = await fetch(
+      `${base}/v1/sessions/s1?workspacePath=${encodeURIComponent("/workspace")}`,
+      { headers: authHeaders() },
+    );
+    expect(remoteUnavailable.status).toBe(503);
+    expect((await remoteUnavailable.json()).error.code).toBe("remote_workspace_unavailable");
 
     mocks.getSession.mockRejectedValueOnce(new Error("sensitive internal stack detail"));
     const internal = await fetch(
@@ -1128,7 +1149,7 @@ describe("desktop local API backend", () => {
         workspacePath: rootPath,
         workspaceIdentity: "remote:ssh:host:22:user:/repo",
       }),
-    ).rejects.toMatchObject({ status: 400, code: "remote_workspace_unsupported" });
+    ).rejects.toMatchObject({ status: 400, code: "project_root_mismatch" });
 
     taskService.sendPrompt.mockRejectedValueOnce(new Error("prompt rejected"));
     await expect(
@@ -1278,5 +1299,357 @@ describe("desktop local API backend", () => {
         runId: "missing",
       }),
     ).resolves.toBe(false);
+  });
+
+  function createRemoteFixture(options: { offline?: boolean } = {}) {
+    const hostId = "remote:ssh:dev.example.com:22:alice";
+    const rootPath = "/srv/app";
+    const workspaceIdentity = buildRemoteHostWorkspaceIdentity(hostId, rootPath);
+    const remoteProject = {
+      id: "remote-proj",
+      hostId,
+      name: "Remote App",
+      nameOverridden: false,
+      roots: [{ rootPath, position: 0, isPrimary: true }],
+      position: 0,
+      pinned: false,
+      deleted: false,
+      createdAt: 0,
+      updatedAt: 0,
+      primaryRootStatus: "available" as const,
+    };
+    const projectService = {
+      readProjects: vi.fn(async (params?: { hostId?: string }) => {
+        if (!params?.hostId) return [];
+        if (params.hostId !== hostId) return [];
+        if (options.offline) throw new Error("project.host-offline");
+        return [remoteProject];
+      }),
+      readTree: vi.fn(async () => ({ projects: [remoteProject], tasks: [] })),
+    };
+    const remoteProjectService = {
+      readDirectory: vi.fn(async () => ({
+        hosts: [
+          {
+            id: hostId,
+            membershipId: "member-1",
+            kind: "ssh" as const,
+            target: {
+              kind: "ssh" as const,
+              host: "dev.example.com",
+              port: 22,
+              username: "alice",
+            },
+            position: 0,
+            connectionStatus: options.offline ? ("offline" as const) : ("online" as const),
+          },
+        ],
+        entries: [
+          {
+            id: "entry-1",
+            hostId,
+            projectId: "remote-proj",
+            name: "Remote App",
+            roots: remoteProject.roots,
+            legacyWorkspace: null,
+            lastSyncedAt: 1,
+          },
+        ],
+      })),
+    };
+    const localServices = {
+      projectService,
+      remoteProjectService,
+    } as unknown as IServiceAccessor;
+    const remote = createFakeServices();
+    return {
+      hostId,
+      rootPath,
+      workspaceIdentity,
+      remoteProject,
+      projectService,
+      remoteProjectService,
+      localServices,
+      remote,
+    };
+  }
+
+  it("discovers remote projects and routes session operations through remote scope attachment", async () => {
+    const fixture = createRemoteFixture();
+    const contexts: Array<Record<string, string | undefined> | undefined> = [];
+    const backend = createDesktopLocalApiBackend({
+      withServices: async <T>(
+        work: (services: IServiceAccessor) => Promise<T>,
+        context?: {
+          workspaceIdentity?: string;
+          workspacePath?: string;
+          hostId?: string;
+          projectId?: string;
+        },
+      ): Promise<T> => {
+        contexts.push(context);
+        return work(context?.workspaceIdentity ? fixture.remote.services : fixture.localServices);
+      },
+    });
+
+    const projects = await backend.listProjects();
+    expect(projects).toEqual([
+      {
+        projectId: "remote-proj",
+        name: "Remote App",
+        hostId: fixture.hostId,
+        pinned: false,
+        workspacePath: "/srv/app",
+        workspaceIdentity: fixture.workspaceIdentity,
+        connectionStatus: "online",
+        primaryRootStatus: "available",
+        roots: [
+          {
+            rootPath: "/srv/app",
+            isPrimary: true,
+            position: 0,
+            workspaceIdentity: fixture.workspaceIdentity,
+          },
+        ],
+      },
+    ]);
+
+    const sessions = await backend.listSessions({ projectId: "remote-proj" });
+    expect(sessions).toEqual([
+      { taskId: "task-1", projectId: "remote-proj" },
+      { taskId: "task-2", projectId: "remote-proj" },
+    ]);
+    expect(fixture.remote.taskService.listTasks).toHaveBeenCalledWith({
+      workspacePath: fixture.rootPath,
+      workspaceIdentity: fixture.workspaceIdentity,
+    });
+    expect(contexts.slice(-2).map((context) => context?.workspaceIdentity)).toEqual([
+      undefined,
+      fixture.workspaceIdentity,
+    ]);
+    expect(contexts.at(-1)).toMatchObject({
+      workspaceIdentity: fixture.workspaceIdentity,
+      workspacePath: fixture.rootPath,
+      hostId: fixture.hostId,
+      projectId: "remote-proj",
+    });
+
+    const created = await backend.createSession({
+      workspaceIdentity: fixture.workspaceIdentity,
+      content: "check remote",
+    });
+    expect(created.session).toEqual({
+      taskId: "task-1",
+      title: "New",
+      projectId: "remote-proj",
+    });
+    expect(fixture.remote.taskService.createTask).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workspacePath: fixture.rootPath,
+        workspaceIdentity: fixture.workspaceIdentity,
+        projectId: "remote-proj",
+        deferPersistenceUntilFirstPrompt: true,
+      }),
+    );
+    expect(fixture.remote.taskService.sendPrompt).toHaveBeenCalledWith({
+      taskId: "task-1",
+      traceId: expect.any(String),
+      content: "check remote",
+      clientMode: "web-remote-replayable",
+    });
+
+    const wslIdentity = "remote:wsl:Ubuntu:/home/dev/app";
+    const snapshot = await backend.getSession({
+      workspaceIdentity: wslIdentity,
+      sessionId: "task-1",
+    });
+    expect(snapshot?.session.meta.taskId).toBe("task-1");
+    expect(contexts.at(-1)?.workspaceIdentity).toBe(wslIdentity);
+
+    await backend.sendMessage({
+      projectId: "remote-proj",
+      sessionId: "task-1",
+      content: "next",
+      inputId: "remote-input-1",
+    });
+    expect(fixture.remote.taskService.resumeTask).toHaveBeenCalledWith({
+      taskId: "task-1",
+      workspacePath: fixture.rootPath,
+      workspaceIdentity: fixture.workspaceIdentity,
+    });
+    expect(fixture.remote.taskService.sendPrompt).toHaveBeenLastCalledWith({
+      taskId: "task-1",
+      traceId: "remote-input-1",
+      content: "next",
+      clientMode: "web-remote-replayable",
+    });
+
+    await backend.cancelSession({ projectId: "remote-proj", sessionId: "task-1" });
+    expect(fixture.remote.taskService.stopGeneration).toHaveBeenCalledWith({
+      taskId: "task-1",
+      workspacePath: fixture.rootPath,
+      workspaceIdentity: fixture.workspaceIdentity,
+    });
+
+    await backend.setModel({
+      projectId: "remote-proj",
+      sessionId: "task-1",
+      modelSelection: { providerId: "zai-standard-api", modelId: "GLM-5.4" },
+    });
+    expect(fixture.remote.taskService.setModel).toHaveBeenCalledWith({
+      taskId: "task-1",
+      traceId: expect.any(String),
+      modelSelection: { providerId: "zai-standard-api", modelId: "GLM-5.4" },
+    });
+
+    await expect(
+      backend.respondPermission({
+        projectId: "remote-proj",
+        sessionId: "task-1",
+        requestId: "req-1",
+        optionId: "allow_once",
+      }),
+    ).resolves.toBe(true);
+    expect(fixture.remote.taskService.respondPermission).toHaveBeenCalledWith({
+      taskId: "task-1",
+      workspacePath: fixture.rootPath,
+      workspaceIdentity: fixture.workspaceIdentity,
+      requestId: "req-1",
+      optionId: "allow_once",
+      response: { decision: "allow" },
+    });
+
+    await expect(
+      backend.respondElicitation({
+        projectId: "remote-proj",
+        sessionId: "task-1",
+        requestId: "ask-1",
+        action: "decline",
+      }),
+    ).resolves.toBe(true);
+    expect(fixture.remote.taskService.respondElicitation).toHaveBeenCalledWith({
+      taskId: "task-1",
+      workspacePath: fixture.rootPath,
+      workspaceIdentity: fixture.workspaceIdentity,
+      requestId: "ask-1",
+      action: "decline",
+      clientMode: "web-remote-replayable",
+    });
+
+    await expect(
+      backend.createAutomation({
+        projectId: "remote-proj",
+        title: "Remote job",
+        prompt: "Run remotely",
+        cronExpr: "0 9 * * *",
+        recurring: true,
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "remote_workspace_unsupported" });
+
+    await expect(
+      backend.getSession({
+        workspaceIdentity: fixture.workspaceIdentity,
+        workspacePath: "/other",
+        sessionId: "task-1",
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "project_root_mismatch" });
+    await expect(
+      backend.getSession({ workspaceIdentity: "remote:ssh:bad", sessionId: "task-1" }),
+    ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+  });
+
+  it("returns cached offline remote projects and reports unavailable remote workspaces", async () => {
+    const fixture = createRemoteFixture({ offline: true });
+    const backend = createDesktopLocalApiBackend({
+      withServices: async <T>(
+        work: (services: IServiceAccessor) => Promise<T>,
+        context?: { workspaceIdentity?: string },
+      ): Promise<T> => {
+        if (context?.workspaceIdentity) {
+          const error = Object.assign(new Error("Remote workspace is not connected."), {
+            code: "REMOTE_WORKSPACE_UNAVAILABLE",
+          });
+          throw error;
+        }
+        return work(fixture.localServices);
+      },
+    });
+
+    await expect(backend.listProjects()).resolves.toEqual([
+      {
+        projectId: "remote-proj",
+        name: "Remote App",
+        hostId: fixture.hostId,
+        pinned: false,
+        workspacePath: "/srv/app",
+        workspaceIdentity: fixture.workspaceIdentity,
+        connectionStatus: "offline",
+        roots: [
+          {
+            rootPath: "/srv/app",
+            isPrimary: true,
+            position: 0,
+            workspaceIdentity: fixture.workspaceIdentity,
+          },
+        ],
+      },
+    ]);
+    await expect(
+      backend.getSession({ projectId: "remote-proj", sessionId: "task-1" }),
+    ).rejects.toMatchObject({ status: 503, code: "remote_workspace_unavailable" });
+  });
+
+  it("rejects ambiguous remote workspace paths across hosts", async () => {
+    const hostIds = ["remote:wsl:Ubuntu", "remote:wsl:Debian"];
+    const projectService = {
+      readProjects: vi.fn(async (params?: { hostId?: string }) => {
+        if (!params?.hostId) return [];
+        const index = hostIds.indexOf(params.hostId);
+        if (index < 0) return [];
+        return [
+          {
+            id: `proj-${index}`,
+            hostId: params.hostId,
+            name: `Remote ${index}`,
+            nameOverridden: false,
+            roots: [{ rootPath: "/repo", position: 0, isPrimary: true }],
+            position: index,
+            pinned: false,
+            deleted: false,
+            createdAt: 0,
+            updatedAt: 0,
+          },
+        ];
+      }),
+    };
+    const remoteProjectService = {
+      readDirectory: vi.fn(async () => ({
+        hosts: hostIds.map((id, position) => ({
+          id,
+          membershipId: `member-${position}`,
+          kind: "wsl" as const,
+          target: { kind: "wsl" as const, distro: id.split(":")[2] },
+          position,
+          connectionStatus: "online" as const,
+        })),
+        entries: hostIds.map((hostId, index) => ({
+          id: `entry-${index}`,
+          hostId,
+          projectId: `proj-${index}`,
+          name: `Remote ${index}`,
+          roots: [{ rootPath: "/repo", position: 0, isPrimary: true }],
+          legacyWorkspace: null,
+          lastSyncedAt: 1,
+        })),
+      })),
+    };
+    const backend = createDesktopLocalApiBackend({
+      withServices: async (work) =>
+        work({ projectService, remoteProjectService } as unknown as IServiceAccessor),
+    });
+
+    await expect(
+      backend.getSession({ workspacePath: "/repo", sessionId: "task-1" }),
+    ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
   });
 });

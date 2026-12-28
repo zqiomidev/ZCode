@@ -62,21 +62,13 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build Windows installer (x64) with bundled Linux x64 remote assets
-        run: pnpm package:win -- --skip-install --remote-targets=linux-x64
+      - name: Build Windows installer (x64)
+        run: pnpm package:win -- --skip-install
 
       - name: Upload Windows installer
         uses: actions/upload-artifact@v4
         with:
           name: zcode-windows-x64
           path: packages/desktop/dist/*.exe
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Upload Linux x64 remote CDN assets
-        uses: actions/upload-artifact@v4
-        with:
-          name: zcode-remote-assets-linux-x64
-          path: packages/desktop/bundled-remote-assets
           if-no-files-found: error
           retention-days: 7

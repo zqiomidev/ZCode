@@ -3,23 +3,20 @@
 /**
  * Windows 安装包一键构建（面向开源/私有构建）。
  *
- * 这个入口只做三件"容易打错"的事，其余全部复用既有脚本：
+ * 这个入口只做两件"容易打错"的事，其余全部复用既有脚本：
  *
  * 1. 国内镜像：npm registry / Electron runtime / electron-builder binaries 三个源统一走 npmmirror，
  *    避免首次构建卡在 GitHub（远端 Node dist 默认已经是 cdn.npmmirror.com，无需覆盖）。
  * 2. 正式身份：显式注入 `ZCODE_ENV=production` + `ZCODE_PREVIEW_IDENTITY=0`。
  *    `.env*` 里没有 ZCODE_ENV，缺了它构建会静默落回 test → `ZCode Preview` + `_TEST` 后缀，
  *    并且使用测试内置 provider 配置。这两个值都是编译期常量，装完再改环境变量无效。
- * 3. 随包 remote assets：staging 出远端运行时归档并裁剪成包内资源，
- *    WSL/SSH 连接不再依赖官方 CDN（默认只打 linux-x64）。
  *
  * 用法：
  *   pnpm package:win
  *   pnpm package:win -- --arch=arm64
- *   pnpm package:win -- --remote-targets=linux-x64,linux-arm64
- *   pnpm package:win -- --skip-install --skip-remote-assets
+ *   pnpm package:win -- --skip-install --skip-build
  */
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import process from "node:process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -51,10 +48,8 @@ const ARCH_ALIASES = new Map([
 function parseArgs(argv) {
   const options = {
     arch: process.env.ZCODE_TARGET_ARCH ?? "x64",
-    remoteTargets: process.env.ZCODE_BUNDLED_REMOTE_TARGETS ?? "linux-x64",
     skipInstall: false,
     skipBuild: false,
-    skipRemoteAssets: false,
     useDomesticMirrors: true,
     enableSigning: false,
     registry: undefined,
@@ -68,15 +63,13 @@ function parseArgs(argv) {
         [
           "用法: node scripts/package-windows.mjs [options]",
           "",
-          "  --arch=<x64|arm64>            目标架构，默认 x64",
-          "  --remote-targets=<a,b>        随包 remote assets 的远端 target，默认 linux-x64",
-          "  --skip-install                不执行 pnpm install",
-          "  --skip-build                  不执行 pnpm build:bootstrap",
-          "  --skip-remote-assets          不 staging / 不随包 remote assets（走官方 CDN）",
-          "  --sign                        保留 electron-builder 签名（需要证书 + 符号链接权限）",
-          "  --no-mirror                   不使用国内镜像预设",
-          "  --registry=<url>              覆盖 npm registry",
-          "  --dry-run                     只打印步骤，不执行",
+          "  --arch=<x64|arm64>   目标架构，默认 x64",
+          "  --skip-install       不执行 pnpm install",
+          "  --skip-build         不执行 pnpm build:bootstrap",
+          "  --sign               保留 electron-builder 签名（需要证书 + 符号链接权限）",
+          "  --no-mirror          不使用国内镜像预设",
+          "  --registry=<url>     覆盖 npm registry",
+          "  --dry-run            只打印步骤，不执行",
         ].join("\n"),
       );
       process.exit(0);
@@ -87,10 +80,6 @@ function parseArgs(argv) {
     }
     if (arg === "--skip-build") {
       options.skipBuild = true;
-      continue;
-    }
-    if (arg === "--skip-remote-assets") {
-      options.skipRemoteAssets = true;
       continue;
     }
     if (arg === "--no-mirror") {
@@ -107,10 +96,6 @@ function parseArgs(argv) {
     }
     if (arg.startsWith("--arch=")) {
       options.arch = arg.slice("--arch=".length);
-      continue;
-    }
-    if (arg.startsWith("--remote-targets=")) {
-      options.remoteTargets = arg.slice("--remote-targets=".length);
       continue;
     }
     if (arg.startsWith("--registry=")) {
@@ -144,7 +129,7 @@ function assertNodeVersion({ dryRun = false } = {}) {
 
 /**
  * 构建期环境：身份 + 镜像。
- * 必须同时给到 install/build/staging/bundle 每一步，否则 Electron 下载、内置 provider 配置
+ * 必须同时给到 install/build/bundle 每一步，否则 Electron 下载、内置 provider 配置
  * 与 electron-builder 的 productName/appId 会取自不同来源。
  */
 function resolveBuildEnv(options) {
@@ -207,28 +192,6 @@ function buildSteps(options) {
       args: ["build:bootstrap"],
     });
   }
-  if (!options.skipRemoteAssets) {
-    // 只构建所选远端 target，避免打 linux-x64 时顺带产出 arm64 归档。
-    steps.push({
-      label: "stage remote assets (linux)",
-      command: pnpmCommand,
-      args: [
-        "--filter",
-        "@zcode/server-cli",
-        "stage:remote-assets",
-        "--linux",
-        `--targets=${options.remoteTargets}`,
-      ],
-    });
-    steps.push({
-      label: `bundle remote assets (${options.remoteTargets})`,
-      command: process.execPath,
-      args: [
-        join(desktopRoot, "scripts", "stage-bundled-remote-assets.mjs"),
-        `--targets=${options.remoteTargets}`,
-      ],
-    });
-  }
   steps.push({
     label: `electron-builder (win/${options.arch})`,
     command: pnpmCommand,
@@ -252,32 +215,6 @@ function findWindowsArtifact(arch) {
   return candidates[0] ?? null;
 }
 
-/**
- * 包体是最终事实：extraResources 没生效时安装包会静默回落到官方 CDN，
- * 因此打包结束后直接检查 unpacked 目录，避免“构建成功但资源没进去”。
- */
-function verifyBundledRemoteAssetsInPackage(arch) {
-  const rootPackageJson = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
-  const version = String(rootPackageJson.version);
-  const unpackedDirName = arch === "arm64" ? "win-arm64-unpacked" : "win-unpacked";
-  const releaseDir = join(
-    desktopRoot,
-    desktopDistDirName,
-    unpackedDirName,
-    "resources",
-    "remote-assets",
-    "releases",
-    version,
-  );
-  if (!existsSync(releaseDir)) {
-    throw new Error(
-      `[package:win] 包内缺少 remote assets: ${releaseDir}；` +
-        "如果本次就是不想随包，请加 --skip-remote-assets",
-    );
-  }
-  console.log(`[package:win] bundled remote assets: ${releaseDir}`);
-}
-
 function main() {
   const options = parseArgs(process.argv.slice(2));
   assertNodeVersion({ dryRun: options.dryRun });
@@ -289,14 +226,12 @@ function main() {
   const mirrorLabel = options.useDomesticMirrors
     ? `domestic (${env.npm_config_registry})`
     : "system default";
-  const remoteAssetsLabel = options.skipRemoteAssets ? "disabled" : options.remoteTargets;
 
   console.log(`[package:win] target=win/${options.arch}`);
   console.log(
     `[package:win] ZCODE_ENV=${env.ZCODE_ENV} productName=${identity.productName} appId=${identity.appId}`,
   );
   console.log(`[package:win] mirrors=${mirrorLabel}`);
-  console.log(`[package:win] bundled remote assets=${remoteAssetsLabel}`);
   console.log(`[package:win] code signing=${options.enableSigning ? "enabled" : "disabled"}`);
   if (options.enableSigning) {
     console.warn(
@@ -330,15 +265,8 @@ function main() {
       `[package:win] 产物名带 Preview/_TEST 标识（${artifact.name}），说明身份注入没有生效`,
     );
   }
-  if (!options.skipRemoteAssets) {
-    verifyBundledRemoteAssetsInPackage(options.arch);
-  }
 
   console.log(`\n[package:win] artifact: ${artifact.path}`);
-  console.log(
-    "[package:win] 如要彻底禁止官方 CDN 回退：启动前设置 ZCODE_REMOTE_ASSET_CDN_DISABLED=1",
-  );
-  console.log("[package:win] 如需临时改回官方 CDN：设置 ZCODE_DISABLE_BUNDLED_REMOTE_ASSETS=1");
 }
 
 try {

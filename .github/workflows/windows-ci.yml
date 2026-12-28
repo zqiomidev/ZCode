@@ -1,10 +1,9 @@
 name: Windows CI
 
 on:
-  pull_request:
-    branches: [main, staging]
   push:
-  workflow_dispatch:
+    tags:
+      - "v*"
 
 permissions:
   contents: read
